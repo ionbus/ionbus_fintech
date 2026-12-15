@@ -1,0 +1,5 @@
+root,series_number,name,rule,parameter
+ES.Index,1,Charles 1,days_before_expiry,5
+CL.Comdty,1,Charles 1,days_before_expiry,5
+CL.Comdty,2,Charles 1,days_before_expiry,5
+CL.Comdty,10,Charles 1,days_before_expiry,5
