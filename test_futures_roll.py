@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import unittest
+from datetime import date
 from tempfile import TemporaryDirectory
 
 import pandas as pd
@@ -9,6 +10,7 @@ from ionbus_parquet_cache import NonDatedParquetDataset
 
 from futures_roll import (
     Adjustment,
+    Anchor,
     RollBreakWarning,
     RollRule,
     calculate_rolling_frame,
@@ -241,9 +243,9 @@ class SeriesTests(unittest.TestCase):
 
     def test_cumulative_prices_and_edges(self) -> None:
         cases: dict[Adjustment, list[float]] = {
-            "none": [1, 8, 40, 51, 4, 3, 7],
-            "additive": [109, 16, 48, 49, 2, 3, 7],
-            "multiplicative": [1.25, 5, 25, 25.5, 2, 3, 7],
+            Adjustment.NONE: [1, 8, 40, 51, 4, 3, 7],
+            Adjustment.ADDITIVE: [109, 16, 48, 49, 2, 3, 7],
+            Adjustment.MULTIPLICATIVE: [1.25, 5, 25, 25.5, 2, 3, 7],
         }
         for method, expected in cases.items():
             result = get_rolled_series(
@@ -253,9 +255,79 @@ class SeriesTests(unittest.TestCase):
                 adjustment=method,
             )
             self.assertEqual(result.contract_id.tolist(), list("HMMUUZZ"))
-            self.assertEqual(result.close.tolist(), expected)
+            self.assertEqual(result.close.tolist(), cases[Adjustment.NONE])
+            self.assertEqual(result.adjusted_close.tolist(), expected)
             self.assertTrue(result.volume.eq(10).all())
             self.assertTrue(result.open_interest.eq(20).all())
+
+    def test_start_anchor(self) -> None:
+        cases: dict[Adjustment, list[float]] = {
+            Adjustment.ADDITIVE: [1.0, -92, -60, -59, -106, -105, -101],
+            Adjustment.MULTIPLICATIVE: [1, 4, 20, 20.4, 1.6, 2.4, 5.6],
+            Adjustment.NONE: self.data.close.iloc[
+                [0, 2, 3, 5, 6, 7, 8]
+            ].tolist(),
+        }
+        for method, expected in cases.items():
+            result = get_rolled_series(
+                "ES.Index",
+                rolls=self.rolls,
+                bars=self.data,
+                adjustment=method,
+                anchor=Anchor.START,
+            )
+            pd.testing.assert_series_equal(
+                result.adjusted_close,
+                pd.Series(expected, name="adjusted_close"),
+                check_exact=False,
+            )
+            self.assertEqual(result.close.tolist(), cases[Adjustment.NONE])
+        sliced = get_rolled_series(
+            "ES.Index",
+            rolls=self.rolls,
+            bars=self.data.tail(1),
+            adjustment="additive",
+            anchor="start",
+        )
+        self.assertEqual(sliced.adjusted_close.tolist(), [-101])
+
+    def test_date_anchor(self) -> None:
+        for method, expected in [
+            (Adjustment.ADDITIVE, [101.0, 8, 40, 41, -6, -5, -1]),
+            (Adjustment.MULTIPLICATIVE, [2.0, 8, 40, 40.8, 3.2, 4.8, 11.2]),
+        ]:
+            result = get_rolled_series(
+                "ES.Index",
+                rolls=self.rolls,
+                bars=self.data,
+                adjustment=method,
+                anchor=date(2025, 6, 13),
+            )
+            pd.testing.assert_series_equal(
+                result.adjusted_close,
+                pd.Series(expected, name="adjusted_close"),
+            )
+        weekend = get_rolled_series(
+            "ES.Index", rolls=self.rolls, bars=self.data, anchor="2025-06-14"
+        )
+        self.assertEqual(
+            weekend.adjusted_close.tolist(), [111, 18, 50, 51, 4, 5, 9]
+        )
+
+    def test_dates_outside_returned_bars_use_schedule_endpoints(self) -> None:
+        for data, when, endpoint in [
+            (self.data, date(2025, 3, 12), Anchor.START),
+            (self.data, date(2025, 12, 2), Anchor.END),
+            (self.data.iloc[3:6], date(2025, 6, 12), Anchor.START),
+            (self.data.iloc[3:6], date(2025, 6, 17), Anchor.END),
+        ]:
+            actual = get_rolled_series(
+                "ES.Index", rolls=self.rolls, bars=data, anchor=when
+            )
+            expected = get_rolled_series(
+                "ES.Index", rolls=self.rolls, bars=data, anchor=endpoint
+            )
+            pd.testing.assert_frame_equal(actual, expected)
 
     def test_first_cycle_and_open_end(self) -> None:
         data = bars(
@@ -288,12 +360,12 @@ class SeriesTests(unittest.TestCase):
             "ES.Index", 1, None, bars=self.data, rolls=rolls
         )
         self.assertEqual(first["name"].unique().tolist(), ["Bob 2"])
-        self.assertEqual(first.close.iloc[0], 4)
+        self.assertEqual(first.adjusted_close.iloc[0], 4)
         for rank in (1, 10):
             selected = get_rolled_series(
                 "ES.Index", rank, "Charles 1", bars=self.data, rolls=rolls
             )
-            self.assertEqual(selected.close.iloc[0], 109)
+            self.assertEqual(selected.adjusted_close.iloc[0], 109)
             self.assertTrue(selected.series_number.eq(rank).all())
         for rank in (0, 11, True, 2):
             with self.assertRaises(ValueError):
@@ -321,10 +393,11 @@ class SeriesTests(unittest.TestCase):
             rolls=self.rolls,
             bars=data.assign(open=3, high=4, low=1, settle=2),
         )
-        self.assertEqual(result.close.tolist(), [9, 10])
+        self.assertEqual(result.close.tolist(), [1, 2])
+        self.assertEqual(result.adjusted_close.tolist(), [9, 10])
         self.assertEqual(
             result.loc[0, ["open", "high", "low", "settle"]].tolist(),
-            [11, 12, 9, 10],
+            [3, 4, 1, 2],
         )
         self.assertEqual(data.close.tolist(), [2, 1])
 

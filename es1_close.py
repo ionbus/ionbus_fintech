@@ -1,0 +1,122 @@
+"""Compare daily ES 1 closing prices before and after roll adjustment."""
+
+import marimo
+
+__generated_with = "0.25.2"
+app = marimo.App(width="full")
+
+with app.setup:
+    from pathlib import Path
+
+    import marimo as mo
+    import pandas as pd
+    import plotly.graph_objects as go
+    from ionbus_parquet_cache import CacheRegistry
+
+    from futures_roll import Adjustment, Anchor, get_rolled_series
+
+
+@app.cell
+def _():
+    cache_dir = Path.home() / "data" / "futures_parquet_cache"
+    root = "ES.Index"
+    series_number = 1
+    schedule = "Charles 1"
+    return cache_dir, root, schedule, series_number
+
+
+@app.cell(hide_code=True)
+def _():
+    adjustment = mo.ui.radio(
+        [Adjustment.ADDITIVE.value, Adjustment.MULTIPLICATIVE.value],
+        value=Adjustment.ADDITIVE.value,
+        inline=True,
+        label="Adjustment",
+    )
+    anchor = mo.ui.radio(
+        [Anchor.START.value, Anchor.END.value, "date"],
+        value=Anchor.END.value,
+        inline=True,
+        label="Anchor",
+    )
+    anchor_date = mo.ui.date(value="2010-01-04", label="Anchor date")
+    mo.vstack([adjustment, anchor], justify="start", gap=2)
+    return adjustment, anchor, anchor_date
+
+
+@app.cell(hide_code=True)
+def _(anchor: mo.ui.radio, anchor_date: mo.ui.date) -> None:
+    mo.vstack([anchor_date] if anchor.value == "date" else [])
+
+
+@app.cell
+def _(
+    adjustment: mo.ui.radio,
+    anchor: mo.ui.radio,
+    anchor_date: mo.ui.date,
+    cache_dir: Path,
+    root: str,
+    schedule: str,
+    series_number: int,
+) -> tuple[pd.DataFrame]:
+    CacheRegistry.instance(futures=cache_dir)
+    prices = get_rolled_series(
+        root,
+        series_number,
+        schedule,
+        adjustment=Adjustment(adjustment.value),
+        anchor=(
+            anchor_date.value
+            if anchor.value == "date"
+            else Anchor(anchor.value)
+        ),
+    )
+    prices["date"] = pd.to_datetime(prices["date"])
+    if prices.empty or not prices.date.is_unique:
+        raise ValueError("Expected one active contract per trading date")
+    return (prices,)
+
+
+@app.cell(hide_code=True)
+def _(prices, root, schedule, series_number):
+    mo.md(f"""
+        # {root} {series_number} · Close vs. adjusted close
+
+        **{schedule}** · {len(prices):,} daily bars ·
+        {prices.date.min():%d %b %Y} – {prices.date.max():%d %b %Y}
+
+        The close follows the active contract. The anchor keeps the first,
+        last or selected date’s contract unchanged. Dates outside the
+        series use the nearer endpoint. Additive adjustment uses price
+        gaps and multiplicative adjustment uses price ratios.
+        """)
+
+
+@app.cell(hide_code=True)
+def _(
+    prices: pd.DataFrame, root: str, series_number: int
+) -> tuple[go.Figure]:
+    fig = prices.plot(
+        title=f"{root.replace('.',' ')} {series_number} Rolled Series",
+        x="date",
+        y=["close", "adjusted_close"],
+        backend="plotly",
+        hover_data=["contract_id"],
+        labels={
+            "value": "Index points",
+            "variable": "Series",
+            "date": "Date",
+        },
+        color_discrete_sequence=["#2463B5", "#C24E19"],
+        template="plotly_white",
+    )
+    fig.update_layout(
+        legend={"orientation": "h", "y": 1.02, "yanchor": "bottom"},
+        hovermode="x unified",
+    )
+    mo.ui.plotly(fig)
+    return (fig,)
+
+
+if __name__ == "__main__":
+    app.run()

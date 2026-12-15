@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
+from datetime import date, datetime
+from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
 
 import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 from ionbus_parquet_cache import CacheRegistry, NonDatedParquetDataset
 
 
@@ -299,39 +301,91 @@ def _select_schedule(
     return selected
 
 
-Adjustment = Literal["additive", "multiplicative", "none"]
+class Adjustment(StrEnum):
+    ADDITIVE = "additive"
+    MULTIPLICATIVE = "multiplicative"
+    NONE = "none"
+
+
+class Anchor(StrEnum):
+    START = "start"
+    END = "end"
+
+
+def _parse_anchor(value: Anchor | str | date) -> Anchor | date:
+    if isinstance(value, date) and not pd.isna(value):
+        return value.date() if isinstance(value, datetime) else value
+    if isinstance(value, str):
+        if value in (Anchor.START, Anchor.END):
+            return Anchor(value)
+        try:
+            return date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(
+                "Expected start, end or an ISO anchor date"
+            ) from exc
+    raise ValueError("Expected start, end or an anchor date")
 
 
 def _holding_periods(
-    schedule: pd.DataFrame, adjustment: Adjustment, first_period_months: int
+    schedule: pd.DataFrame,
+    first_period_months: int,
 ) -> pd.DataFrame:
     """The outgoing contract owns its roll session through the close."""
     dates = schedule.roll_date
     first = dates.iloc[0] - pd.DateOffset(months=first_period_months)
     switches = (dates + pd.Timedelta(days=1)).tolist()
-    periods = pd.DataFrame(
+    return pd.DataFrame(
         {
             "contract_id": [schedule.front_id.iloc[0], *schedule.back_id],
+            "period_index": np.arange(len(dates) + 1),
             "start_inclusive": [first, *switches],
             "end_exclusive": [*switches, pd.NaT],
         }
     )
-    # Each outgoing contract includes its own roll and all later rolls.
-    if adjustment == "additive":
+
+
+def _offsets(
+    schedule: pd.DataFrame,
+    adjustment: Adjustment,
+    anchor: Anchor | date,
+    bar_dates: pd.Series,
+) -> np.ndarray:
+    """Keep the anchor contract unchanged and adjust in both directions."""
+    if isinstance(anchor, date) and not bar_dates.empty:
+        first, last = pd.to_datetime(bar_dates.iloc[[0, -1]]).dt.date.tolist()
+        if anchor < first:
+            anchor = Anchor.START
+        elif anchor > last:
+            anchor = Anchor.END
+    if isinstance(anchor, date):
+        # A roll at today's close still belongs to the outgoing contract.
+        pivot = int(
+            schedule.roll_date.searchsorted(pd.Timestamp(anchor), side="left")
+        )
+    else:
+        pivot = 0 if anchor == Anchor.START else len(schedule)
+    if adjustment == Adjustment.ADDITIVE:
         deltas = schedule.delta.to_numpy(dtype=float)
         if not np.isfinite(deltas).all():
             raise ValueError("Additive rolls require finite deltas")
-        periods["offset_value"] = np.r_[deltas[::-1].cumsum()[::-1], 0.0]
-    elif adjustment == "multiplicative":
+        return np.r_[
+            deltas[:pivot][::-1].cumsum()[::-1],
+            0.0,
+            -deltas[pivot:].cumsum(),
+        ]
+    elif adjustment == Adjustment.MULTIPLICATIVE:
         factors = schedule.factor.to_numpy(dtype=float)
         if not np.isfinite(factors).all() or (factors <= 0).any():
             raise ValueError(
                 "Multiplicative rolls require positive finite factors"
             )
-        periods["offset_value"] = np.r_[factors[::-1].cumprod()[::-1], 1.0]
-    else:
-        periods["offset_value"] = 0.0
-    return periods
+        return np.r_[
+            factors[:pivot][::-1].cumprod()[::-1],
+            1.0,
+            1.0 / factors[pivot:].cumprod(),
+        ]
+    return np.zeros(len(schedule) + 1)
 
 
 def get_rolled_series(
@@ -339,7 +393,8 @@ def get_rolled_series(
     series_number: int = 1,
     name: str | None = None,
     *,
-    adjustment: Adjustment = "additive",
+    adjustment: Adjustment | str = Adjustment.ADDITIVE,
+    anchor: Anchor | str | date = Anchor.END,
     first_period_months: int | None = None,
     rolls: pd.DataFrame | None = None,
     bars: pd.DataFrame | None = None,
@@ -350,14 +405,18 @@ def get_rolled_series(
     Supply frames directly or register the futures cache with CacheRegistry.
     Bars need root, contract_id and exchange trading date (date). Intraday
     bars may also carry a timestamp. All supplied frames remain unchanged.
+    Return the original bar prices with adjusted_close alongside close.
+    Anchor the full schedule to its first or last contract, or supply a
+    date to keep that holding unchanged. Dates outside the returned bars
+    use the corresponding schedule endpoint.
     Start one cycle before the first roll (three months for ES, one for CL).
     Keep the last incoming contract until its bars end or the next roll.
     """
     if type(series_number) is not int or not 1 <= series_number <= 10:
         raise ValueError("series_number must be an integer from 1 to 10")
-    if adjustment not in ("none", "additive", "multiplicative"):
-        raise ValueError(f"Unknown adjustment: {adjustment}")
-    if root == "CL.Comdty" and adjustment == "multiplicative":
+    adjustment = Adjustment(adjustment)
+    anchor = _parse_anchor(anchor)
+    if root == "CL.Comdty" and adjustment == Adjustment.MULTIPLICATIVE:
         raise ValueError("Use additive or unadjusted prices for CL.Comdty")
 
     daily = "futures.daily.choweric"
@@ -378,45 +437,56 @@ def get_rolled_series(
         raise ValueError(
             "Supply a positive first_period_months for this root"
         )
-    periods = _holding_periods(schedule, adjustment, first_period_months)
+    periods = _holding_periods(schedule, first_period_months)
     if bars is None:
         source = CacheRegistry.instance().get_dataset(daily)
         if source is None:
             raise ValueError("Register a futures cache or supply bars")
         source.refresh()
-        bars = source.read_data(filters=[("root", "=", root)])
-
-    # Join only the keys so the original dtypes and timestamps survive.
-    keys = bars.loc[:, ["root", "contract_id", "date"]].copy()
-    keys["bar_index"] = np.arange(len(bars))
-    keys["date"] = pd.to_datetime(keys["date"]).dt.normalize()
+        # Filter twice deliberately. Arrow prunes files regardless of the
+        # caller's DuckDB version. In tests, 1.0.0 pushed down root equality
+        # but missed a two-root IN filter. 1.4.3 pushed down both. The first
+        # release with the fix is unknown. Keep WHERE for all input paths,
+        # including caller-supplied frames that may contain multiple roots.
+        scan = source.pyarrow_dataset(filters=[("root", "=", root)])
+    else:
+        # Join only the keys to preserve caller dtypes and timestamps.
+        keys = bars.loc[:, ["root", "contract_id", "date"]].copy()
+        keys["bar_index"] = np.arange(len(bars))
+        keys["date"] = pd.to_datetime(keys["date"]).dt.normalize()
+        scan = pa.Table.from_pandas(keys, preserve_index=False)
     with duckdb.connect() as db:
-        db.register("bar_keys", keys)
-        db.register("periods", periods)
-        matches = db.execute(
+        db.register("bars_to_roll", scan)
+        # Older DuckDB releases cannot scan pandas 3 string columns directly.
+        db.register(
+            "periods", pa.Table.from_pandas(periods, preserve_index=False)
+        )
+        query = db.sql(
             """
-            SELECT b.bar_index, p.offset_value
-            FROM bar_keys b JOIN periods p ON b.contract_id = p.contract_id
+            SELECT b.*, p.period_index
+            FROM bars_to_roll b JOIN periods p ON b.contract_id = p.contract_id
              AND b.date >= p.start_inclusive
              AND (p.end_exclusive IS NULL OR b.date < p.end_exclusive)
             WHERE b.root = ?
-            ORDER BY b.date, b.bar_index
+            ORDER BY b.date
             """,
-            [root],
-        ).df()
-    result = bars.iloc[matches.bar_index.to_numpy()].reset_index(drop=True)
+            params=[root],
+        )
+        result = query.to_arrow_table().to_pandas()
+    if bars is not None:
+        result = result.sort_values(["date", "bar_index"], ignore_index=True)
+    offsets = _offsets(schedule, adjustment, anchor, result["date"])
+    offset = offsets[result.pop("period_index").to_numpy()]
+    if bars is not None:
+        result = bars.iloc[result.bar_index.to_numpy()].reset_index(drop=True)
     result["series_number"] = series_number
     result["name"] = schedule["name"].iloc[0] if "name" in schedule else None
-    if adjustment != "none":
-        offset = matches.offset_value
-        for field in ("open", "high", "low", "close", "settle"):
-            if field in result:
-                prices = result[field]
-                result[field] = (
-                    prices + offset
-                    if adjustment == "additive"
-                    else prices * offset
-                )
+    if adjustment == Adjustment.ADDITIVE:
+        result["adjusted_close"] = result["close"] + offset
+    elif adjustment == Adjustment.MULTIPLICATIVE:
+        result["adjusted_close"] = result["close"] * offset
+    else:
+        result["adjusted_close"] = result["close"]
     if "timestamp" in result:
         result = result.sort_values(["date", "timestamp"], ignore_index=True)
     return result

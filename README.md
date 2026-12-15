@@ -70,7 +70,10 @@ instruction. It leaves `Bob1` untouched.
 ### Working with a rolling frame
 
 Register the IonBus cache once. The function reads the latest roll and
-daily snapshots, filtering bars by root in IonBus before the DuckDB join.
+daily snapshots. It passes a lazy, root-filtered PyArrow dataset from
+IonBus to DuckDB. Arrow can prune unrelated partitions even on DuckDB
+versions that do not push the SQL filter down. DuckDB also checks the
+root in the query. Only matching bars are materialized in pandas.
 
 ```python
 from ionbus_parquet_cache import CacheRegistry
@@ -213,38 +216,74 @@ on the calendar day before its trading date.
 SELECT d.*
 FROM futures_daily AS d
 JOIN holding_periods AS h
-  ON d.root = h.root
- AND d.contract_id = h.contract_id
+  ON d.contract_id = h.contract_id
  AND d.date >= h.start_inclusive
  AND (h.end_exclusive IS NULL OR d.date < h.end_exclusive)
-ORDER BY d.root, d.date;
+WHERE d.root = ?
+ORDER BY d.date;
 ```
 
 An inner join omits dates when the selected contract has no bar.
 
+#### Why filter the root twice?
+
+The PyArrow filter lets IonBus skip unrelated Parquet files before DuckDB
+reads the bars. The SQL `WHERE` clause enforces the requested root for
+every input, including caller-supplied DataFrames that bypass IonBus.
+
+We cannot assume which DuckDB version a caller has installed. In our
+tests, both 1.0.0 and 1.4.3 pushed down the single-root equality filter
+used above. With `root IN ('ES.Index', 'NQ.Index')`, DuckDB 1.0.0 opened
+all 299 files, while 1.4.3 opened only the 48 matching files. We have
+not identified the first release that fixed this case. Filtering in
+PyArrow kept the scan to 48 files on both versions.
+
 #### Apply cumulative adjustments
 
-Set `adjustment` to `"additive"` (default), `"multiplicative"` or `"none"`.
-Each holding's cumulative adjustment applies to open, high, low, close
-and settle when present. Timestamps, volume and open interest are preserved.
+Set `adjustment` to `Adjustment.ADDITIVE` (default),
+`Adjustment.MULTIPLICATIVE` or `Adjustment.NONE`. Both `Adjustment` and
+`Anchor` are string enums. Their lowercase string values still work.
+The original bar fields, including OHLC and settlement, stay unchanged.
+`adjusted_close` contains the adjusted close, or a copy of `close`
+when adjustment is `"none"`. Both prices come from one series call.
+
+```python
+from datetime import date
+
+from futures_roll import Adjustment, Anchor, get_rolled_series
+
+es = get_rolled_series(
+    "ES.Index", 1, "Charles 1",
+    adjustment=Adjustment.ADDITIVE, anchor=date(2010, 1, 4),
+)
+es.plot(x="date", y=["close", "adjusted_close"], backend="plotly")
+```
+
 CL.Comdty rejects multiplicative adjustment.
 
 For products that trade near zero, **use additive adjustment only** across
 the entire series. Still record every defined ratio, including negative
 ratios and ratios from dates when both prices are positive.
 
-**Back-adjustment** — keep the newest contract
-unchanged and adjust earlier prices to its scale.
+The default `Anchor.END` leaves the newest contract unchanged.
+`Anchor.START` keeps the oldest contract unchanged. Both refer to the
+full roll schedule even when you supply a slice of bars.
 
-| Method | Store per roll | Apply to an earlier price P |
-| --- | --- | --- |
-| Additive | `delta = B - F` | `P + sum(deltas)` |
-| Multiplicative | `factor = B / F` | `P * product(factors)` |
+Pass a date or an ISO string such as `"2010-01-04"` to keep the contract
+active on that date unchanged (additive offset 0 or multiplier 1).
+The outgoing contract owns the roll date. The incoming contract takes
+over the next calendar day, even on a weekend. Dates before the first
+returned bar use `Anchor.START`. Dates after the last use `Anchor.END`.
 
-Accumulate across the rolls between the price's contract and the newest
-contract, working backward using `cumsum` or `cumprod`. For example, if
-the front is 100 and the back is 105, store +5 and 1.05. Either adjustment
-maps the front price to 105 on that date.
+Select both settings interactively in [the ES notebook](es1_close.py).
+
+| Method | Store per roll | End anchor | Start anchor |
+| --- | --- | --- | --- |
+| Additive | `delta = B - F` | Add subsequent gaps | Subtract prior gaps |
+| Multiplicative | `factor = B / F` | Multiply by subsequent ratios | Divide by prior ratios |
+
+For example, if the front is 100 and the back is 105, store +5 and 1.05.
+An end anchor maps 100 to 105. A start anchor maps 105 to 100.
 
 ### Input data and open decisions
 
