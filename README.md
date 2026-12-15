@@ -2,7 +2,30 @@
 
 ## Futures rolls
 
-### Named roll instructions
+A rolled futures series follows successive contracts as one continuous
+price history. The roll information tells you which contract to use on
+each date and how to adjust prices when the contract changes.
+
+1. **Define a rule.** Choose a product, contract rank, schedule name and
+   target roll date, such as five business days before expiry.
+2. **Calculate roll information.** Use daily prices and contract details
+   to find the actual roll dates. Save each contract’s inclusive start
+   and end dates and the price adjustments for the roll into the next contract.
+3. **Build a rolled series.** Pass a PyArrow dataset and the roll information
+   to `get_rolled_series`. The same schedule works for daily, minute or
+   second bars.
+
+**Already have roll information?** [Start at step 3](#3-build-a-rolled-series).
+A compatible pandas DataFrame from any source works. You can skip rule
+definition, calculation and cache registration entirely.
+
+```python
+from futures_roll import get_rolled_series
+
+prices = get_rolled_series(dataset, roll_info)
+```
+
+### 1. Define a rule
 
 A futures product can have several equally valid roll schedules. Each
 **roll instruction** is identified by `(root, series_number, name)`.
@@ -27,40 +50,6 @@ the timing argument on `RollRule` and `parameter` supplies its integer value.
 Each `RollRule` carries the root, series number (1–10), name and timing
 settings together.
 
-The IonBus non-dated dataset `futures.reference.rolls` stores all
-schedules in one Parquet file per snapshot. **One row describes one
-contract holding.** Each schedule is a sequence of inclusive calendar
-intervals. The final holding may have a null end date.
-
-After registering the cache, load all holdings once and select a schedule
-by its root, rank and name. The same frame can serve multiple requests.
-
-```python
-from futures_roll import get_roll_info, get_rolls
-
-rolls = get_rolls()
-available = rolls[["root", "series_number", "name"]].drop_duplicates()
-roll_info = get_roll_info("ES.Index", 1, "Charles 1", rolls=rolls)
-```
-
-#### Supplying a schedule from another generator
-
-The reader uses the saved holdings directly. The generator can choose
-contracts and dates by any method. Pass one pandas DataFrame as
-`roll_info` with continuous, non-overlapping holding periods.
-
-| Columns | Meaning |
-| --- | --- |
-| `root` | Product root used to filter the dataset |
-| `series_number`, `name` | Optional labels for an external schedule |
-| `contract_id` | Contract to read for this interval |
-| `start_inclusive`, `end_inclusive` | First and last exchange dates |
-| `delta`, `factor` | Additive gap and price ratio for the transition to the next row |
-
-Only the chosen adjustment column is needed for pricing. The final
-row has no outgoing transition. Its adjustments are unused. The reader
-never looks up expiry dates, estimates the first start or runs a roll rule.
-
 For example, another user could define two versions for the same root.
 
 | Series | Name | Target roll date |
@@ -72,41 +61,23 @@ Bob can keep both versions and compare the resulting series on the same
 price data. A new snapshot of `Bob2` extends its history under the same
 instruction. It leaves `Bob1` untouched.
 
-#### Planned workflow
+### 2. Calculate roll information
 
-1. **Define and save.** Bob saves `ES.Index` / `Bob2` with a rule of six
-   business days before expiry. This instruction can exist before any
-   rolls have been calculated.
-2. **Build or refresh.** A periodic job reads each saved instruction and
-   looks up its frame by root, series number and name. It builds missing frames
-   from daily history and checks existing frames for newly due rolls.
-   When it adds rolls, it saves the complete updated frame under the same
-   root, series number and name.
-3. **Select and apply.** Requesting `ES.Index` / `Bob2` selects that
-   frame for daily or intraday bars. Requesting just `ES.Index` selects
-   the first available frame for series 1 of that root. The order is unspecified,
-   so supply the name when the choice matters.
+`calculate_rolling_frame` uses unadjusted daily bars and contract reference
+data to produce a holding schedule. After the first completed roll,
+N transitions give N + 1 holdings. The last row has a null end date,
+delta and factor. An update closes that row and adds a new open row.
 
-### Working with a rolling frame
+The built-in generator starts the first holding one cycle before the
+earliest actual roll. The default is three calendar months for ES.Index
+and one for CL.Comdty at every rank. Set `first_period_months` on
+`RollRule` for another cycle. The start is saved with the holding.
 
-Pass the PyArrow dataset to roll as the first argument. Its rows determine
-the frequency. The same holding schedule works with daily, minute or
-second bars. Call `get_roll_info` to select a schedule from IonBus or
-supply a DataFrame directly to `get_rolled_series`.
+To migrate a legacy event frame, call `holding_periods_from_events`
+on each named schedule in chronological order before combining them.
 
-```python
-from ionbus_parquet_cache import CacheRegistry
-from futures_roll import get_roll_info, get_rolled_series
-
-registry = CacheRegistry.instance(futures=cache_dir)
-daily = registry.get_dataset("futures.daily.choweric").pyarrow_dataset()
-roll_info = get_roll_info("ES.Index", 1, "Charles 1")
-es = get_rolled_series(daily, roll_info)
-raw = get_rolled_series(daily, roll_info, adjustment="none")
-```
-
-To build a custom schedule from a daily DataFrame and apply it to
-a minute-bar PyArrow dataset, pass the calculated frame directly.
+For example, calculate the `Bob2` schedule from daily bars and reuse it
+with a minute-bar dataset.
 
 ```python
 from futures_roll import RollRule, calculate_rolling_frame
@@ -122,20 +93,10 @@ roll_info = calculate_rolling_frame(daily_bars, contracts, rule)
 minutes = get_rolled_series(minute_dataset, roll_info)
 ```
 
-### 1. Calculate the rolling frame
-
-`calculate_rolling_frame` uses unadjusted daily bars and contract reference
-data to produce a holding schedule. After the first completed roll,
-N transitions give N + 1 holdings. The last row has a null end date,
-delta and factor. An update closes that row and adds a new open row.
-
-The built-in generator starts the first holding one cycle before the
-earliest actual roll. The default is three calendar months for ES.Index
-and one for CL.Comdty at every rank. Set `first_period_months` on
-`RollRule` for another cycle. The start is saved with the holding.
-
-To migrate a legacy event frame, call `holding_periods_from_events`
-on each named schedule in chronological order before combining them.
+The IonBus non-dated dataset `futures.reference.rolls` stores all
+schedules in one Parquet file per snapshot. **One row describes one
+contract holding.** Each schedule is a sequence of inclusive calendar
+intervals. The final holding may have a null end date.
 
 #### Initial build and daily updates
 
@@ -145,8 +106,10 @@ schedules in the shared snapshot. For an in-memory update, pass only
 the matching schedule as `existing` to `calculate_rolling_frame`.
 
 ```python
+from ionbus_parquet_cache import CacheRegistry
 from futures_roll import update_rolling_frame
 
+registry = CacheRegistry.instance(futures=cache_dir)
 output = registry.get_dataset("futures.reference.rolls")
 rolls = update_rolling_frame(output, daily_bars, contracts, rule)
 ```
@@ -210,11 +173,7 @@ front price F and back price B on the actual roll date. If F is exactly
 zero, keep the roll and its additive delta and store a null for the
 undefined ratio.
 
-### 2. Get a rolled series
-
-`get_roll_info(root, series_number=1, name=None)` accepts ranks 1–10.
-With `name=None`, the first name for the matching root and rank wins in
-stored row order. An unknown schedule raises `ValueError`.
+### 3. Build a rolled series
 
 `get_rolled_series(dataset, roll_info)` applies a single schedule without
 reading the cache. Output includes the active contract ID and any series
@@ -225,6 +184,57 @@ The dataset needs `root`, `contract_id`, `close` and exchange trading
 preserves the input frequency and uses the roll dates
 and factors exactly as recorded. Missing intraday bars leave gaps in the
 output without triggering a new search for a roll date.
+
+#### Supplying a schedule from another generator
+
+The reader uses the saved holdings directly. The generator can choose
+contracts and dates by any method. Pass one pandas DataFrame as
+`roll_info` with continuous, non-overlapping holding periods.
+
+| Columns | Meaning |
+| --- | --- |
+| `root` | Product root used to filter the dataset |
+| `series_number`, `name` | Optional labels for an external schedule |
+| `contract_id` | Contract to read for this interval |
+| `start_inclusive`, `end_inclusive` | First and last exchange dates |
+| `delta`, `factor` | Additive gap and price ratio for the transition to the next row |
+
+Only the chosen adjustment column is needed for pricing. The final
+row has no outgoing transition. Its adjustments are unused. The reader
+never looks up expiry dates, estimates the first start or runs a roll rule.
+
+#### Select a stored schedule
+
+`get_roll_info(root, series_number=1, name=None)` accepts ranks 1–10.
+With `name=None`, the first name for the matching root and rank wins in
+stored row order. An unknown schedule raises `ValueError`.
+
+Pass the PyArrow dataset to roll as the first argument. Its rows determine
+the frequency. The same holding schedule works with daily, minute or
+second bars. Call `get_roll_info` to select a schedule from IonBus or
+supply a DataFrame directly to `get_rolled_series`.
+
+```python
+from ionbus_parquet_cache import CacheRegistry
+from futures_roll import get_roll_info, get_rolled_series
+
+registry = CacheRegistry.instance(futures=cache_dir)
+daily = registry.get_dataset("futures.daily.choweric").pyarrow_dataset()
+roll_info = get_roll_info("ES.Index", 1, "Charles 1")
+es = get_rolled_series(daily, roll_info)
+raw = get_rolled_series(daily, roll_info, adjustment="none")
+```
+
+After registering the cache, load all holdings once and select a schedule
+by its root, rank and name. The same frame can serve multiple requests.
+
+```python
+from futures_roll import get_roll_info, get_rolls
+
+rolls = get_rolls()
+available = rolls[["root", "series_number", "name"]].drop_duplicates()
+roll_info = get_roll_info("ES.Index", 1, "Charles 1", rolls=rolls)
+```
 
 #### Select bars with DuckDB
 
