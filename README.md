@@ -7,7 +7,8 @@ price history. The roll information tells you which contract to use on
 each date and how to adjust prices when the contract changes.
 
 1. **Define a rule.** Choose a product, contract rank, schedule name and
-   target roll date, such as five business days before expiry.
+   timing rule, such as five business days before expiry or the 15th
+   of the contract month.
 2. **Calculate roll information.** Use daily prices and contract details
    to find the actual roll dates. Save each contract’s inclusive start
    and end dates and the price adjustments for the roll into the next contract.
@@ -47,8 +48,28 @@ Store one instruction per row in [roll_instructions.csv](roll_instructions.csv).
 The four `Charles 1` instructions cover ES.Index 1 and CL.Comdty 1, 2 and
 10. All target five business days before expiry. The `rule` column names
 the timing argument on `RollRule` and `parameter` supplies its integer value.
-Each `RollRule` carries the root, series number (1–10), name and timing
-settings together.
+Each `RollRule` carries the root, series number (1–10), name and one
+of two timing rules.
+
+- `days_before_expiry` counts business days back from the last trade date.
+- `day_of_month` uses the **contract month** encoded in the symbol and
+  stored in `contract_month` (YYYYMM). In 2025, M5, U5 and Z5 designate
+  June, September and December, even if trading ends in an earlier month.
+
+Positive values (1–31) select a day that must exist in the contract month.
+Negative values count calendar days back from the first of that month.
+
+| `day_of_month` | Target for M5 (June 2025) |
+| --- | --- |
+| `15` | June 15 |
+| `1` | June 1 |
+| `0` | Invalid, raises `ValueError` |
+| `-1` | May 31 |
+| `-12` | May 20 |
+
+The usual backward search starts at the target. May 31, 2025 is a
+Saturday, so the first date checked is Friday, May 30. To target the
+expiry date itself, use `days_before_expiry=0`.
 
 For example, another user could define two versions for the same root.
 
@@ -117,7 +138,8 @@ rolls = update_rolling_frame(output, daily_bars, contracts, rule)
 Supply the complete eligible chain with `root`, `contract_id` and integer
 `contract_month` (YYYYMM). For expiry rules supply approved `last_trade_date`
 values and optionally `date_basis`. To target the 15th of the contract
-month, use `day_of_month=15` in place of `days_before_expiry=6`. Daily bars need `root`, `contract_id`,
+month, use `day_of_month=15` in place of `days_before_expiry=6`.
+Daily bars need `root`, `contract_id`,
 `date` and the chosen price field (default `close`). Include the full search
 window for every pending roll. The latest supplied date for the root marks
 the last complete session. Pass a pandas `CustomBusinessDay` as `calendar`
@@ -144,7 +166,7 @@ series rolled earlier. Advance the chain one position for the next target.
 | Rule | Target | Example |
 | --- | --- | --- |
 | Business days before expiry | Count back N business days, excluding expiry itself. | Five business days before a Friday expiry is the preceding Friday in a week without holidays. |
-| Day of the expiry month | Start on calendar day D of the expiry month. | For D = 15 and a June expiry, start on June 15. |
+| Day of the contract month | Select a calendar day in the month or count backward from its first day. | For a June contract, 15 targets June 15 and −12 targets May 20. |
 
 For either rule, check the target date first. If it is a weekend or holiday,
 move to the preceding business day. If either contract lacks a usable price
@@ -351,7 +373,7 @@ the starting point.
 
 #### Which dates and months count?
 
-- Define the month for a day-of-month rule explicitly. Under
+- Check that the target falls within the contract’s trading life. Under
   [NYMEX Rule 200.102.F](https://www.cmegroup.com/content/dam/cmegroup/rulebook/NYMEX/2/200.pdf),
   June WTI crude stops trading in May. June 15 would be too late. Flag an
   invalid target separately from a missing price.

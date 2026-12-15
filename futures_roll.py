@@ -39,7 +39,14 @@ class RollBreakWarning(UserWarning):
 
 @dataclass(frozen=True)
 class RollRule:
-    """Identify one named schedule and choose its roll timing."""
+    """Identify one named schedule and choose its roll timing.
+
+    days_before_expiry counts business days back from the last trade date.
+    day_of_month uses the first eligible contract's named month. Values
+    1–31 select a day in that month. Negative values count calendar days
+    back from the first of that month. Zero raises ValueError.
+    Specify exactly one timing rule.
+    """
 
     root: str
     series_number: int
@@ -76,9 +83,12 @@ class RollRule:
                 )
         elif (
             type(self.day_of_month) is not int
-            or not 1 <= self.day_of_month <= 31
+            or self.day_of_month == 0
+            or self.day_of_month > 31
         ):
-            raise ValueError("day_of_month must be an integer from 1 to 31")
+            raise ValueError(
+                "day_of_month must be a negative integer or 1 to 31"
+            )
 
     def target(
         self,
@@ -89,6 +99,9 @@ class RollRule:
         """Return the target date before adjusting for nontrading days."""
         if self.day_of_month is not None:
             year, month_number = divmod(int(month), 100)
+            if self.day_of_month < 0:
+                first = pd.Timestamp(year, month_number, 1)
+                return first + pd.Timedelta(days=self.day_of_month)
             return pd.Timestamp(year, month_number, self.day_of_month)
         if not isinstance(expiry, pd.Timestamp):
             return pd.NaT

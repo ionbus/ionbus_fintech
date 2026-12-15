@@ -33,7 +33,7 @@ def _():
 def _():
     adjustment = mo.ui.radio(
         [Adjustment.ADDITIVE.value, Adjustment.MULTIPLICATIVE.value],
-        value=Adjustment.ADDITIVE.value,
+        value=Adjustment.MULTIPLICATIVE.value,
         inline=True,
         label="Adjustment",
     )
@@ -51,10 +51,11 @@ def _():
 @app.cell(hide_code=True)
 def _(anchor, anchor_date):
     mo.vstack([anchor_date] if anchor.value == "date" else [])
+    return
 
 
 @app.cell
-def _(cache_dir: Path, root: str, schedule: str, series_number: int):
+def _(cache_dir, root, schedule, series_number):
     _registry = CacheRegistry.instance(futures=cache_dir)
     _daily = _registry.get_dataset("futures.daily.choweric")
     if _daily is None:
@@ -96,6 +97,7 @@ def _(prices, root, schedule, series_number):
         series use the nearer endpoint. Additive adjustment uses price
         gaps and multiplicative adjustment uses price ratios.
         """)
+    return
 
 
 @app.cell(hide_code=True)
@@ -119,6 +121,12 @@ def _(prices, root, series_number):
         hovermode="x unified",
     )
     mo.ui.plotly(fig)
+    return
+
+
+@app.cell
+def _():
+    return
 
 
 if __name__ == "__main__":

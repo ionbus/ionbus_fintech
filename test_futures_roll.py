@@ -169,6 +169,32 @@ class RollTests(unittest.TestCase):
         self.assertEqual(rolls.delta.iloc[:-1].tolist(), [1])
         self.assertTrue(pd.isna(rolls.expiry.iloc[0]))
 
+    def test_contract_month_offsets(self) -> None:
+        calendar = pd.offsets.CustomBusinessDay()
+        for month, day, expected in [
+            (202506, -12, "2025-05-20"),
+            (202506, 1, "2025-06-01"),
+            (202501, -1, "2024-12-31"),
+            (202403, -1, "2024-02-29"),
+        ]:
+            rule = RollRule("ES.Index", 1, "Test", day_of_month=day)
+            self.assertEqual(
+                rule.target(month, pd.NaT, calendar), pd.Timestamp(expected)
+            )
+        for invalid in (0, 32, True):
+            with self.assertRaisesRegex(ValueError, "day_of_month"):
+                RollRule("ES.Index", 1, "Test", day_of_month=invalid)
+
+    def test_negative_day_weekend(self) -> None:
+        rule = RollRule("ES.Index", 1, "Test", day_of_month=-1)
+        data = bars(("2025-05-30", "M", 2), ("2025-05-30", "U", 3))
+        frame = calculate_rolling_frame(data, self.chain.iloc[1:], rule)
+        self.assertEqual(
+            frame.target_date.iloc[0], pd.Timestamp("2025-05-31")
+        )
+        self.assertEqual(frame.roll_date.iloc[0], pd.Timestamp("2025-05-30"))
+        self.assertEqual(frame.parameter.iloc[0], -1)
+
     def test_holiday_and_zero(self) -> None:
         calendar = pd.offsets.CustomBusinessDay(holidays=["2025-03-14"])
         data = bars(
