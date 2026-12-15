@@ -10,7 +10,6 @@ with app.setup:
 
     import marimo as mo
     import pandas as pd
-    import plotly.graph_objects as go
     from ionbus_parquet_cache import CacheRegistry
 
     from futures_roll import Adjustment, Anchor, get_rolled_series
@@ -45,20 +44,21 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(anchor: mo.ui.radio, anchor_date: mo.ui.date) -> None:
+def _(anchor, anchor_date):
     mo.vstack([anchor_date] if anchor.value == "date" else [])
+    return
 
 
 @app.cell
 def _(
-    adjustment: mo.ui.radio,
-    anchor: mo.ui.radio,
-    anchor_date: mo.ui.date,
-    cache_dir: Path,
-    root: str,
-    schedule: str,
-    series_number: int,
-) -> tuple[pd.DataFrame]:
+    adjustment,
+    anchor,
+    anchor_date,
+    cache_dir,
+    root,
+    schedule,
+    series_number,
+):
     CacheRegistry.instance(futures=cache_dir)
     prices = get_rolled_series(
         root,
@@ -90,12 +90,11 @@ def _(prices, root, schedule, series_number):
         series use the nearer endpoint. Additive adjustment uses price
         gaps and multiplicative adjustment uses price ratios.
         """)
+    return
 
 
 @app.cell(hide_code=True)
-def _(
-    prices: pd.DataFrame, root: str, series_number: int
-) -> tuple[go.Figure]:
+def _(prices, root, series_number):
     fig = prices.plot(
         title=f"{root.replace('.',' ')} {series_number} Rolled Series",
         x="date",
@@ -115,7 +114,7 @@ def _(
         hovermode="x unified",
     )
     mo.ui.plotly(fig)
-    return (fig,)
+    return
 
 
 if __name__ == "__main__":

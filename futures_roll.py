@@ -353,7 +353,8 @@ def _offsets(
 ) -> np.ndarray:
     """Keep the anchor contract unchanged and adjust in both directions."""
     if isinstance(anchor, date) and not bar_dates.empty:
-        first, last = pd.to_datetime(bar_dates.iloc[[0, -1]]).dt.date.tolist()
+        endpoints = bar_dates.take([0, -1])
+        first, last = pd.to_datetime(endpoints).dt.date.tolist()
         if anchor < first:
             anchor = Anchor.START
         elif anchor > last:
