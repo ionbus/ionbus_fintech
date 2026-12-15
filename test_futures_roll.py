@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import time
 import unittest
+from dataclasses import replace
 from datetime import date
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.dataset as ds
 from ionbus_parquet_cache import NonDatedParquetDataset
 
 from futures_roll import (
@@ -14,7 +18,9 @@ from futures_roll import (
     RollBreakWarning,
     RollRule,
     calculate_rolling_frame,
+    get_roll_info,
     get_rolled_series,
+    holding_periods_from_events,
     update_rolling_frame,
 )
 
@@ -35,7 +41,7 @@ class RollTests(unittest.TestCase):
                 "last_trade_date": ["2025-03-21", "2025-06-20", "2025-09-19"],
             }
         )
-        self.rule = RollRule(days_before_expiry=5)
+        self.rule = RollRule("ES.Index", 1, "Charles 1", days_before_expiry=5)
 
     def calc(
         self,
@@ -43,15 +49,12 @@ class RollTests(unittest.TestCase):
         rule: RollRule | None = None,
         *,
         existing: pd.DataFrame | None = None,
-        series_number: int = 1,
         calendar: pd.offsets.CustomBusinessDay | None = None,
     ) -> pd.DataFrame:
         return calculate_rolling_frame(
             data,
             self.chain,
             rule or self.rule,
-            root="ES.Index",
-            series_number=series_number,
             existing=existing,
             calendar=calendar,
         )
@@ -59,16 +62,33 @@ class RollTests(unittest.TestCase):
     def test_series_identity_and_legacy_frames(self) -> None:
         data = bars(("2025-03-14", "H", 2), ("2025-03-14", "M", 3))
         first = self.calc(data)
-        self.assertEqual(first.series_number.tolist(), [1])
-        legacy = first.drop(columns="series_number")
+        self.assertEqual(first.series_number.tolist(), [1, 1])
+        self.assertEqual(first["name"].tolist(), ["Charles 1"] * 2)
+        self.assertEqual(first.anchor_id.dropna().tolist(), ["H"])
+        with self.assertRaisesRegex(ValueError, "name"):
+            self.calc(data, replace(self.rule, name="Bob2"), existing=first)
+        legacy = first.iloc[:-1].drop(
+            columns=[
+                "series_number",
+                "name",
+                "anchor_id",
+                "contract_id",
+                "start_inclusive",
+                "end_inclusive",
+            ]
+        )
         pd.testing.assert_frame_equal(self.calc(data, existing=legacy), first)
         for saved in (first, legacy):
             with self.assertRaisesRegex(ValueError, "different series"):
-                self.calc(data, existing=saved, series_number=2)
-        for invalid in (0, -1, True):
-            with self.assertRaisesRegex(ValueError, "positive integer"):
-                self.calc(data, series_number=invalid)
-        self.assertTrue(self.calc(data, series_number=10).empty)
+                self.calc(
+                    data, replace(self.rule, series_number=2), existing=saved
+                )
+        for invalid in (0, -1, True, 11):
+            with self.assertRaisesRegex(ValueError, "series_number"):
+                replace(self.rule, series_number=invalid)
+        self.assertTrue(
+            self.calc(data, replace(self.rule, series_number=10)).empty
+        )
 
     def test_ranked_pairs_search_independently(self) -> None:
         months = pd.date_range("2025-03-01", periods=12, freq="MS")
@@ -98,9 +118,7 @@ class RollTests(unittest.TestCase):
             return calculate_rolling_frame(
                 daily,
                 chain,
-                self.rule,
-                root="CL.Comdty",
-                series_number=rank,
+                replace(self.rule, root="CL.Comdty", series_number=rank),
                 existing=existing,
             )
 
@@ -110,14 +128,15 @@ class RollTests(unittest.TestCase):
         self.assertEqual(first.roll_date.iloc[0], pd.Timestamp("2025-03-14"))
         self.assertEqual(tenth.target_date.iloc[0], first.target_date.iloc[0])
         self.assertEqual(tenth.roll_date.iloc[0], pd.Timestamp("2025-03-13"))
+        self.assertEqual(tenth.anchor_id.iloc[:-1].tolist(), ["C1"])
         self.assertEqual(tenth.factor.iloc[0], 63 / 60)
         with self.assertWarnsRegex(RollBreakWarning, "C10 to C11"):
             self.assertTrue(compute(march.iloc[:3], 10).empty)
         pd.testing.assert_frame_equal(compute(march.iloc[:3], 1), first)
         full = compute(data, 10, tenth)
-        self.assertEqual(full.front_id.tolist(), ["C10", "C11"])
-        self.assertEqual(full.back_id.tolist(), ["C11", "C12"])
-        self.assertEqual(full.delta.tolist(), [3, 4])
+        self.assertEqual(full.front_id.iloc[:-1].tolist(), ["C10", "C11"])
+        self.assertEqual(full.back_id.iloc[:-1].tolist(), ["C11", "C12"])
+        self.assertEqual(full.delta.iloc[:-1].tolist(), [3, 4])
         pd.testing.assert_frame_equal(full, compute(data, 10))
 
     def test_window_counts_sessions_even_when_bars_missing(self) -> None:
@@ -136,9 +155,7 @@ class RollTests(unittest.TestCase):
             self.assertTrue(self.calc(data.drop(index=3)).empty)
         with self.assertWarns(RollBreakWarning):
             self.assertTrue(
-                self.calc(
-                    data, RollRule(days_before_expiry=5, lookback=9)
-                ).empty
+                self.calc(data, replace(self.rule, lookback=9)).empty
             )
 
     def test_missing_expiry_only_blocks_expiry_rule(self) -> None:
@@ -146,8 +163,10 @@ class RollTests(unittest.TestCase):
         data = bars(("2025-03-14", "H", 2), ("2025-03-14", "M", 3))
         with self.assertWarnsRegex(RollBreakWarning, "H: missing expiry"):
             self.assertTrue(self.calc(data).empty)
-        rolls = self.calc(data, RollRule(day_of_month=14))
-        self.assertEqual(rolls.delta.tolist(), [1])
+        rolls = self.calc(
+            data, RollRule("ES.Index", 1, "Charles 1", day_of_month=14)
+        )
+        self.assertEqual(rolls.delta.iloc[:-1].tolist(), [1])
         self.assertTrue(pd.isna(rolls.expiry.iloc[0]))
 
     def test_holiday_and_zero(self) -> None:
@@ -159,7 +178,9 @@ class RollTests(unittest.TestCase):
             ("2025-03-14", "M", 6),
         )
         row = self.calc(
-            data, RollRule(day_of_month=15, lookback=0), calendar=calendar
+            data,
+            RollRule("ES.Index", 1, "Charles 1", day_of_month=15, lookback=0),
+            calendar=calendar,
         ).iloc[0]
         self.assertEqual(row.roll_date, pd.Timestamp("2025-03-13"))
         self.assertEqual(row.delta, -2)
@@ -175,11 +196,42 @@ class RollTests(unittest.TestCase):
         )
         with self.assertWarns(RollBreakWarning):
             first = self.calc(data)
-        self.assertEqual(first.factor.tolist(), [-0.5])
+        self.assertEqual(first.factor.iloc[:-1].tolist(), [-0.5])
         complete = pd.concat([data, bars(("2025-06-13", "M", 4))])
         pd.testing.assert_frame_equal(
             self.calc(complete, existing=first), self.calc(complete)
         )
+
+    def test_shared_snapshot(self) -> None:
+        data = bars(("2025-03-14", "H", 2), ("2025-03-14", "M", 3))
+        first = self.calc(data)
+        others = pd.concat(
+            [
+                first.assign(name="Bob2"),
+                first.assign(series_number=2),
+                first.assign(root="CL.Comdty"),
+            ],
+            ignore_index=True,
+        )
+        with TemporaryDirectory() as tmp:
+            output = NonDatedParquetDataset(cache_dir=tmp, name="test.rolls")
+            path = Path(tmp) / "seed.parquet"
+            others.to_parquet(path, index=False)
+            output.import_snapshot(
+                path, provenance={"daily_dataset": "test.daily"}
+            )
+            time.sleep(1.05)
+            result = update_rolling_frame(output, data, self.chain, self.rule)
+            pd.testing.assert_frame_equal(result, first)
+            expected = pd.concat([others, first], ignore_index=True)
+            pd.testing.assert_frame_equal(output.read_data(), expected)
+            self.assertEqual(
+                output.read_provenance()["daily_dataset"], "test.daily"
+            )
+            pd.testing.assert_frame_equal(
+                update_rolling_frame(output, data, self.chain, self.rule),
+                first,
+            )
 
     def test_snapshot_refresh(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -190,9 +242,7 @@ class RollTests(unittest.TestCase):
                 output = NonDatedParquetDataset(
                     cache_dir=tmp, name="test.rolls"
                 )
-                frame = update_rolling_frame(
-                    output, data, chain, self.rule, root="ES.Index"
-                )
+                frame = update_rolling_frame(output, data, chain, self.rule)
                 return output, frame
 
             data = bars(("2025-03-14", "H", 2), ("2025-03-14", "M", 3))
@@ -203,7 +253,11 @@ class RollTests(unittest.TestCase):
             self.assertEqual(output.current_suffix, suffix)
             pd.testing.assert_frame_equal(first, unchanged)
             with self.assertRaises(ValueError):
-                self.calc(data, RollRule(day_of_month=10), existing=first)
+                self.calc(
+                    data,
+                    RollRule("ES.Index", 1, "Charles 1", day_of_month=10),
+                    existing=first,
+                )
             # IonBus snapshot suffixes have one-second resolution.
             time.sleep(1.05)
             output, full = update(
@@ -211,8 +265,13 @@ class RollTests(unittest.TestCase):
                 self.chain,
             )
             self.assertNotEqual(output.current_suffix, suffix)
-            self.assertEqual(full.delta.tolist(), [1, 3])
+            self.assertEqual(full.delta.iloc[:-1].tolist(), [1, 3])
             pd.testing.assert_frame_equal(output.read_data(), full)
+
+
+def dataset(frame: pd.DataFrame) -> ds.Dataset:
+    frame = frame.assign(date=pd.to_datetime(frame.date).dt.date)
+    return ds.dataset(pa.Table.from_pandas(frame, preserve_index=False))
 
 
 class SeriesTests(unittest.TestCase):
@@ -222,11 +281,21 @@ class SeriesTests(unittest.TestCase):
                 "root": "ES.Index",
                 "series_number": 1,
                 "name": "Charles 1",
-                "front_id": ["H", "M", "U"],
-                "back_id": ["M", "U", "Z"],
-                "roll_date": ["2025-03-14", "2025-06-13", "2025-09-12"],
-                "delta": [100, 10, -2],
-                "factor": [2, 1.25, 0.5],
+                "contract_id": list("HMUZ"),
+                "start_inclusive": [
+                    "2024-12-14",
+                    "2025-03-15",
+                    "2025-06-14",
+                    "2025-09-13",
+                ],
+                "end_inclusive": [
+                    "2025-03-14",
+                    "2025-06-13",
+                    "2025-09-12",
+                    None,
+                ],
+                "delta": [100, 10, -2, None],
+                "factor": [2, 1.25, 0.5, None],
             }
         )
         self.data = bars(
@@ -241,6 +310,14 @@ class SeriesTests(unittest.TestCase):
             ("2025-12-01", "Z", 7),
         ).assign(volume=10, open_interest=20)
 
+    def test_preserve_dataset_filter_and_select_root(self) -> None:
+        other = self.data.assign(root="Other", close=99)
+        source = dataset(pd.concat([self.data, other]))
+        filtered = source.filter(ds.field("date") >= date(2025, 9, 15))
+        result = get_rolled_series(filtered, self.rolls)
+        self.assertEqual(result.close.tolist(), [3, 7])
+        self.assertEqual(filtered.count_rows(), 4)
+
     def test_cumulative_prices_and_edges(self) -> None:
         cases: dict[Adjustment, list[float]] = {
             Adjustment.NONE: [1, 8, 40, 51, 4, 3, 7],
@@ -249,9 +326,8 @@ class SeriesTests(unittest.TestCase):
         }
         for method, expected in cases.items():
             result = get_rolled_series(
-                "ES.Index",
-                rolls=self.rolls.iloc[::-1],
-                bars=self.data.iloc[::-1],
+                dataset(self.data.iloc[::-1]),
+                self.rolls.iloc[::-1],
                 adjustment=method,
             )
             self.assertEqual(result.contract_id.tolist(), list("HMMUUZZ"))
@@ -270,9 +346,8 @@ class SeriesTests(unittest.TestCase):
         }
         for method, expected in cases.items():
             result = get_rolled_series(
-                "ES.Index",
-                rolls=self.rolls,
-                bars=self.data,
+                dataset(self.data),
+                self.rolls,
                 adjustment=method,
                 anchor=Anchor.START,
             )
@@ -283,9 +358,8 @@ class SeriesTests(unittest.TestCase):
             )
             self.assertEqual(result.close.tolist(), cases[Adjustment.NONE])
         sliced = get_rolled_series(
-            "ES.Index",
-            rolls=self.rolls,
-            bars=self.data.tail(1),
+            dataset(self.data.tail(1)),
+            self.rolls,
             adjustment="additive",
             anchor="start",
         )
@@ -297,9 +371,8 @@ class SeriesTests(unittest.TestCase):
             (Adjustment.MULTIPLICATIVE, [2.0, 8, 40, 40.8, 3.2, 4.8, 11.2]),
         ]:
             result = get_rolled_series(
-                "ES.Index",
-                rolls=self.rolls,
-                bars=self.data,
+                dataset(self.data),
+                self.rolls,
                 adjustment=method,
                 anchor=date(2025, 6, 13),
             )
@@ -308,7 +381,9 @@ class SeriesTests(unittest.TestCase):
                 pd.Series(expected, name="adjusted_close"),
             )
         weekend = get_rolled_series(
-            "ES.Index", rolls=self.rolls, bars=self.data, anchor="2025-06-14"
+            dataset(self.data),
+            self.rolls,
+            anchor="2025-06-14",
         )
         self.assertEqual(
             weekend.adjusted_close.tolist(), [111, 18, 50, 51, 4, 5, 9]
@@ -321,13 +396,29 @@ class SeriesTests(unittest.TestCase):
             (self.data.iloc[3:6], date(2025, 6, 12), Anchor.START),
             (self.data.iloc[3:6], date(2025, 6, 17), Anchor.END),
         ]:
-            actual = get_rolled_series(
-                "ES.Index", rolls=self.rolls, bars=data, anchor=when
-            )
+            actual = get_rolled_series(dataset(data), self.rolls, anchor=when)
             expected = get_rolled_series(
-                "ES.Index", rolls=self.rolls, bars=data, anchor=endpoint
+                dataset(data), self.rolls, anchor=endpoint
             )
             pd.testing.assert_frame_equal(actual, expected)
+
+    def test_inclusive_calendar_boundaries(self) -> None:
+        sunday = pd.Timestamp("2025-03-16")
+        monday = pd.Timestamp("2025-03-17")
+        periods = self.rolls.iloc[:2].assign(
+            start_inclusive=[sunday, monday], end_inclusive=[sunday, pd.NaT]
+        )
+        self.assertEqual(periods.end_inclusive.iloc[0], sunday)
+        self.assertEqual(periods.start_inclusive.iloc[1], monday)
+        self.assertTrue(pd.isna(periods.end_inclusive.iloc[1]))
+        data = bars(
+            ("2025-03-16", "H", 1),
+            ("2025-03-16", "M", 2),
+            ("2025-03-17", "H", 3),
+            ("2025-03-17", "M", 4),
+        )
+        result = get_rolled_series(dataset(data), periods)
+        self.assertEqual(result.close.tolist(), [1, 4])
 
     def test_first_cycle_and_open_end(self) -> None:
         data = bars(
@@ -343,13 +434,34 @@ class SeriesTests(unittest.TestCase):
             ("ES.Index", [1, 2, 3, 4, 6]),
             ("CL.Comdty", [3, 4, 6]),
         ]:
+            events = pd.DataFrame(
+                {
+                    "root": root,
+                    "series_number": 1,
+                    "name": "Charles 1",
+                    "front_id": "H",
+                    "back_id": "M",
+                    "roll_date": ["2025-03-14"],
+                }
+            )
             result = get_rolled_series(
-                root,
-                rolls=self.rolls.iloc[:1].assign(root=root),
-                bars=data.assign(root=root),
+                dataset(data.assign(root=root)),
+                holding_periods_from_events(events),
                 adjustment="none",
             )
             self.assertEqual(result.close.tolist(), expected)
+
+    def test_external_schedule(self) -> None:
+        periods = self.rolls.iloc[:2].assign(
+            root="Custom",
+            start_inclusive=["2025-03-14", "2025-03-15"],
+            end_inclusive=["2025-03-14", "2025-03-17"],
+        )
+        periods = periods.drop(columns=["name", "series_number", "factor"])
+        result = get_rolled_series(
+            dataset(self.data.assign(root="Custom")), periods
+        )
+        self.assertEqual(result.close.tolist(), [8])
 
     def test_selection(self) -> None:
         other = self.rolls.assign(name="Bob 2", delta=1)
@@ -357,41 +469,46 @@ class SeriesTests(unittest.TestCase):
             [self.rolls.assign(series_number=10), other, self.rolls]
         )
         first = get_rolled_series(
-            "ES.Index", 1, None, bars=self.data, rolls=rolls
+            dataset(self.data), get_roll_info("ES.Index", rolls=rolls)
         )
         self.assertEqual(first["name"].unique().tolist(), ["Bob 2"])
         self.assertEqual(first.adjusted_close.iloc[0], 4)
         for rank in (1, 10):
             selected = get_rolled_series(
-                "ES.Index", rank, "Charles 1", bars=self.data, rolls=rolls
+                dataset(self.data),
+                get_roll_info("ES.Index", rank, "Charles 1", rolls=rolls),
             )
             self.assertEqual(selected.adjusted_close.iloc[0], 109)
             self.assertTrue(selected.series_number.eq(rank).all())
         for rank in (0, 11, True, 2):
             with self.assertRaises(ValueError):
-                get_rolled_series(
-                    "ES.Index", rank, bars=self.data, rolls=rolls
-                )
+                get_roll_info("ES.Index", rank, rolls=rolls)
         with self.assertRaisesRegex(ValueError, "No roll schedule"):
-            get_rolled_series(
-                "ES.Index", 1, "Bob", bars=self.data, rolls=rolls
-            )
+            get_roll_info("ES.Index", 1, "Bob", rolls=rolls)
+
+    def test_reject_mixed_schedules(self) -> None:
+        for other in (
+            self.rolls.assign(root="Other"),
+            self.rolls.assign(name="Other"),
+            self.rolls.assign(series_number=2),
+        ):
+            with self.assertRaisesRegex(ValueError, "one schedule"):
+                get_rolled_series(
+                    dataset(self.data), pd.concat([self.rolls, other])
+                )
 
     def test_one_roll_and_intraday(self) -> None:
         data = bars(("2025-03-17", "M", 2), ("2025-03-17", "M", 1)).assign(
             timestamp=pd.to_datetime(["2025-03-17 09:30", "2025-03-16 18:00"])
         )
-        result = get_rolled_series(
-            "ES.Index", rolls=self.rolls.iloc[:1], bars=data
-        )
+        result = get_rolled_series(dataset(data), self.rolls.iloc[:2])
         self.assertEqual(result.close.tolist(), [1, 2])
         self.assertEqual(
             result.timestamp.tolist(), data.timestamp.tolist()[::-1]
         )
         result = get_rolled_series(
-            "ES.Index",
-            rolls=self.rolls,
-            bars=data.assign(open=3, high=4, low=1, settle=2),
+            dataset(data.assign(open=3, high=4, low=1, settle=2)),
+            self.rolls,
         )
         self.assertEqual(result.close.tolist(), [1, 2])
         self.assertEqual(result.adjusted_close.tolist(), [9, 10])
@@ -403,15 +520,16 @@ class SeriesTests(unittest.TestCase):
 
     def test_bad_chain_and_invalid_ratios(self) -> None:
         with self.assertRaisesRegex(ValueError, "continuous"):
-            get_rolled_series(
-                "ES.Index", rolls=self.rolls.drop(index=1), bars=self.data
-            )
+            get_rolled_series(dataset(self.data), self.rolls.drop(index=1))
         with self.assertRaisesRegex(ValueError, "positive finite"):
             get_rolled_series(
-                "ES.Index",
-                rolls=self.rolls.assign(factor=-1),
-                bars=self.data,
+                dataset(self.data),
+                self.rolls.assign(factor=-1),
                 adjustment="multiplicative",
             )
         with self.assertRaisesRegex(ValueError, "CL.Comdty"):
-            get_rolled_series("CL.Comdty", adjustment="multiplicative")
+            get_rolled_series(
+                dataset(self.data),
+                self.rolls.assign(root="CL.Comdty"),
+                adjustment="multiplicative",
+            )

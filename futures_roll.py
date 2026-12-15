@@ -4,16 +4,33 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from datetime import date, datetime
-from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import duckdb
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-from ionbus_parquet_cache import CacheRegistry, NonDatedParquetDataset
+from ionbus_parquet_cache import NonDatedParquetDataset
+
+from rolled_series import (
+    Adjustment,
+    Anchor,
+    get_roll_info,
+    get_rolled_series,
+    get_rolls,
+)
+
+__all__ = [
+    "Adjustment",
+    "Anchor",
+    "RollBreakWarning",
+    "RollRule",
+    "calculate_rolling_frame",
+    "get_roll_info",
+    "get_rolled_series",
+    "get_rolls",
+    "holding_periods_from_events",
+    "update_rolling_frame",
+]
 
 
 class RollBreakWarning(UserWarning):
@@ -22,13 +39,27 @@ class RollBreakWarning(UserWarning):
 
 @dataclass(frozen=True)
 class RollRule:
-    """Choose exactly one target rule for a contract chain."""
+    """Identify one named schedule and choose its roll timing."""
+
+    root: str
+    series_number: int
+    name: str
 
     days_before_expiry: int | None = None
     day_of_month: int | None = None
     lookback: int = 10
+    first_period_months: int | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.root, str) or not self.root.strip():
+            raise ValueError("root must be a nonempty string")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("name must be a nonempty string")
+        if (
+            type(self.series_number) is not int
+            or not 1 <= self.series_number <= 10
+        ):
+            raise ValueError("series_number must be an integer from 1 to 10")
         if type(self.lookback) is not int or self.lookback < 0:
             raise ValueError(
                 "lookback must be a nonnegative number of business days"
@@ -70,6 +101,8 @@ class RollRule:
 _FIELDS = [
     "root",
     "series_number",
+    "name",
+    "anchor_id",
     "front_id",
     "back_id",
     "rule",
@@ -87,13 +120,116 @@ _FIELDS = [
 ]
 
 
+def holding_periods_from_events(
+    events: pd.DataFrame,
+    first_period_months: int | None = None,
+    *,
+    first_start: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Convert one chronological event chain into explicit holdings."""
+    if events.empty:
+        return events.assign(
+            contract_id=None, start_inclusive=pd.NaT, end_inclusive=pd.NaT
+        )
+    dates = pd.to_datetime(events.roll_date).dt.normalize()
+    if (
+        dates.isna().any()
+        or not dates.is_monotonic_increasing
+        or not dates.is_unique
+        or events.front_id.iloc[1:].tolist()
+        != events.back_id.iloc[:-1].tolist()
+        or len(events[["root", "series_number", "name"]].drop_duplicates())
+        != 1
+    ):
+        raise ValueError("Expected one chronological roll chain")
+    if first_start is None:
+        months = first_period_months
+        if months is None:
+            months = {"ES.Index": 3, "CL.Comdty": 1}.get(events.root.iloc[0])
+        if type(months) is not int or months < 1:
+            raise ValueError(
+                "Supply a positive first_period_months for this root"
+            )
+        first_start = dates.iloc[0] - pd.DateOffset(months=months)
+    if first_start > dates.iloc[0]:
+        raise ValueError("First holding starts after its end")
+    # Copy the identity and rule metadata, leaving outgoing fields null.
+    identity = [
+        "root",
+        "series_number",
+        "name",
+        "rule",
+        "parameter",
+        "lookback",
+        "price_field",
+    ]
+    current = events.iloc[[-1]][events.columns.intersection(identity)]
+    periods = pd.concat([events, current], ignore_index=True)
+    periods.insert(
+        3, "contract_id", [*events.front_id, events.back_id.iloc[-1]]
+    )
+    periods.insert(
+        4, "start_inclusive", [first_start, *(dates + pd.Timedelta(days=1))]
+    )
+    periods.insert(5, "end_inclusive", [*dates, pd.NaT])
+    return periods
+
+
 def calculate_rolling_frame(
     daily_bars: pd.DataFrame,
     contracts: pd.DataFrame,
-    roll_rule: RollRule,
+    rule: RollRule,
     *,
-    root: str,
-    series_number: int = 1,
+    existing: pd.DataFrame | None = None,
+    price_field: str = "close",
+    calendar: pd.offsets.CustomBusinessDay | None = None,
+) -> pd.DataFrame:
+    """Build one named holding schedule, retaining the open final contract."""
+    first_start = None
+    events = existing if existing is not None and not existing.empty else None
+    if (
+        existing is not None
+        and not existing.empty
+        and "start_inclusive" in existing
+    ):
+        if not set(_FIELDS).issubset(existing.columns):
+            raise ValueError(
+                "Refresh this schedule with its original generator"
+            )
+        if not pd.isna(existing.end_inclusive.iloc[-1]):
+            raise ValueError("Expected an open final holding")
+        if (
+            len(existing) < 2
+            or existing.contract_id.iloc[-1] != existing.back_id.iloc[-2]
+        ):
+            raise ValueError("Expected a matching open holding")
+        first_start = existing.start_inclusive.iloc[-1]
+        events = existing.iloc[:-1][_FIELDS]
+    updated = _calculate_events(
+        daily_bars,
+        contracts,
+        rule,
+        existing=events,
+        price_field=price_field,
+        calendar=calendar,
+    )
+    if existing is not None and first_start is not None:
+        completed = existing.iloc[:-1]
+        if len(updated) == len(completed):
+            return existing
+        # Close only the previously open holding. Never re-estimate saved dates.
+        tail = holding_periods_from_events(
+            updated.iloc[len(completed) :], first_start=first_start
+        )
+        return pd.concat([completed, tail], ignore_index=True)
+    return holding_periods_from_events(updated, rule.first_period_months)
+
+
+def _calculate_events(
+    daily_bars: pd.DataFrame,
+    contracts: pd.DataFrame,
+    rule: RollRule,
+    *,
     existing: pd.DataFrame | None = None,
     price_field: str = "close",
     calendar: pd.offsets.CustomBusinessDay | None = None,
@@ -107,8 +243,7 @@ def calculate_rolling_frame(
     The nearest eligible contract sets the target for every series.
     Series N searches independently for prices on contracts N and N+1.
     """
-    if type(series_number) is not int or series_number < 1:
-        raise ValueError("series_number must be a positive integer")
+    root, series_number = rule.root, rule.series_number
     if calendar is None:
         calendar = pd.offsets.CustomBusinessDay()
     chain = contracts.loc[contracts.root == root].sort_values(
@@ -119,12 +254,12 @@ def calculate_rolling_frame(
             raise ValueError(f"Expected unique non-null {key} for {root}")
     # Offset the priced pair only. Keep the target calendar at the front.
     ids = chain.contract_id.iloc[series_number - 1 :].tolist()
-    rule = (
+    method = (
         "days_before_expiry"
-        if roll_rule.days_before_expiry is not None
+        if rule.days_before_expiry is not None
         else "day_of_month"
     )
-    parameter = getattr(roll_rule, rule)
+    parameter = getattr(rule, method)
     previous = (
         existing if existing is not None else pd.DataFrame(columns=_FIELDS)
     )
@@ -136,11 +271,20 @@ def calculate_rolling_frame(
             previous.insert(1, "series_number", 1)
         if not previous.series_number.eq(series_number).fillna(False).all():
             raise ValueError("Saved schedule has a different series number")
+        if "name" not in previous or "anchor_id" not in previous:
+            previous = previous.copy()
+            if "name" not in previous:
+                previous.insert(2, "name", rule.name)
+            if "anchor_id" not in previous:
+                previous.insert(
+                    3, "anchor_id", chain.contract_id.iloc[:n].tolist()
+                )
         expected = {
+            "name": rule.name,
             "root": root,
-            "rule": rule,
+            "rule": method,
             "parameter": parameter,
-            "lookback": roll_rule.lookback,
+            "lookback": rule.lookback,
             "price_field": price_field,
         }
         if any(
@@ -148,10 +292,11 @@ def calculate_rolling_frame(
             for k, v in expected.items()
         ):
             raise ValueError(
-                "Saved schedule has a different root, rule or price field"
+                "Saved schedule has a different root, name, rule or price field"
             )
         if (
-            previous.front_id.tolist() != ids[:n]
+            previous.anchor_id.tolist() != chain.contract_id.iloc[:n].tolist()
+            or previous.front_id.tolist() != ids[:n]
             or previous.back_id.tolist() != ids[1 : n + 1]
         ):
             raise ValueError(
@@ -182,7 +327,7 @@ def calculate_rolling_frame(
         contract = chain.iloc[i]
         raw_expiry = contract.get("last_trade_date")
         expiry = pd.NaT if raw_expiry is None else pd.Timestamp(raw_expiry)
-        target = roll_rule.target(contract.contract_month, expiry, calendar)
+        target = rule.target(contract.contract_month, expiry, calendar)
         if not isinstance(target, pd.Timestamp):
             warnings.warn(
                 f"{contract.contract_id}: missing expiry, deferring roll",
@@ -195,7 +340,7 @@ def calculate_rolling_frame(
             break
         # Missing bars still count toward the business-day search limit.
         sessions = pd.date_range(
-            end=due, periods=roll_rule.lookback + 1, freq=calendar
+            end=due, periods=rule.lookback + 1, freq=calendar
         )
         pair = prices.reindex(index=sessions, columns=[front, back]).dropna()
         if last is not None:
@@ -215,11 +360,13 @@ def calculate_rolling_frame(
             {
                 "root": root,
                 "series_number": series_number,
+                "name": rule.name,
+                "anchor_id": contract.contract_id,
                 "front_id": front,
                 "back_id": back,
-                "rule": rule,
+                "rule": method,
                 "parameter": parameter,
-                "lookback": roll_rule.lookback,
+                "lookback": rule.lookback,
                 "price_field": price_field,
                 "expiry": expiry,
                 "date_basis": contract.get("date_basis"),
@@ -233,7 +380,7 @@ def calculate_rolling_frame(
         )
     if not rows:
         return previous
-    new = pd.DataFrame(rows, columns=_FIELDS)
+    new = pd.DataFrame(rows, columns=_FIELDS).astype({"date_basis": "str"})
     return pd.concat([previous, new], ignore_index=True) if n else new
 
 
@@ -241,253 +388,62 @@ def update_rolling_frame(
     output: NonDatedParquetDataset,
     daily_bars: pd.DataFrame,
     contracts: pd.DataFrame,
-    roll_rule: RollRule,
+    rule: RollRule,
     *,
-    root: str,
-    series_number: int = 1,
     price_field: str = "close",
     calendar: pd.offsets.CustomBusinessDay | None = None,
 ) -> pd.DataFrame:
-    """Publish a full local snapshot only when a single writer adds rolls."""
+    """Return one schedule and append new events to the shared snapshot."""
     output.refresh()
-    saved = output.read_data() if output.current_suffix is not None else None
+    saved = (
+        output.read_data().reset_index(drop=True)
+        if output.current_suffix is not None
+        else None
+    )
+    previous = None
+    if saved is not None:
+        if "start_inclusive" not in saved:
+            raise ValueError(
+                "Convert the event snapshot to holding periods first"
+            )
+        previous = saved.loc[
+            (saved.root == rule.root)
+            & (saved.series_number == rule.series_number)
+            & (saved["name"] == rule.name)
+        ]
     frame = calculate_rolling_frame(
         daily_bars,
         contracts,
-        roll_rule,
-        root=root,
-        series_number=series_number,
-        existing=saved,
+        rule,
+        existing=(
+            previous.reset_index(drop=True) if previous is not None else None
+        ),
         price_field=price_field,
         calendar=calendar,
     )
-    if len(frame) > (len(saved) if saved is not None else 0):
+    count = len(previous) if previous is not None else 0
+    if len(frame) > count:
+        snapshot = frame
+        if saved is not None and previous is not None:
+            # Replace the open row in place so default schedule order is stable.
+            pos = int(previous.index[-1]) if count else len(saved)
+            snapshot = pd.concat(
+                [
+                    saved.iloc[:pos],
+                    frame.iloc[max(count - 1, 0) :],
+                    saved.iloc[pos + 1 :],
+                ],
+                ignore_index=True,
+            )
+        # The previous snapshot's dates and timing rule may no longer apply.
+        provenance = {}
+        if saved is not None:
+            provenance["previous_snapshot"] = output.current_suffix
+            daily = output.read_provenance().get("daily_dataset")
+            if daily:
+                provenance["daily_dataset"] = daily
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "rolls.parquet"
-            frame.to_parquet(path, index=False, engine="pyarrow")
-            output.import_snapshot(path)
+            snapshot.to_parquet(path, index=False, engine="pyarrow")
+            output.import_snapshot(path, provenance=provenance)
     return frame
-
-
-def _select_schedule(
-    rolls: pd.DataFrame, root: str, series_number: int, name: str | None
-) -> pd.DataFrame:
-    selected = rolls.loc[
-        (rolls["root"] == root) & (rolls["series_number"] == series_number)
-    ]
-    if name is None and "name" in selected and not selected.empty:
-        name = selected["name"].iloc[0]
-    if name is not None:
-        if "name" not in selected:
-            raise ValueError("The supplied rolling frame has no names")
-        selected = selected.loc[selected["name"] == name]
-    if selected.empty:
-        raise ValueError(
-            f"No roll schedule for {root} {series_number}, {name=}"
-        )
-
-    selected = selected.copy()
-    selected["roll_date"] = pd.to_datetime(
-        selected["roll_date"]
-    ).dt.normalize()
-    selected = selected.sort_values("roll_date").reset_index(drop=True)
-    if selected[["roll_date", "front_id", "back_id"]].isna().any().any():
-        raise ValueError("Roll dates and contract IDs must be present")
-    if not selected.roll_date.is_unique:
-        raise ValueError("Roll dates must be unique")
-    ids = [*selected.front_id, selected.back_id.iloc[-1]]
-    if ids[1:] != selected.back_id.tolist() or len(set(ids)) != len(ids):
-        raise ValueError("Roll events must form a continuous contract chain")
-    return selected
-
-
-class Adjustment(StrEnum):
-    ADDITIVE = "additive"
-    MULTIPLICATIVE = "multiplicative"
-    NONE = "none"
-
-
-class Anchor(StrEnum):
-    START = "start"
-    END = "end"
-
-
-def _parse_anchor(value: Anchor | str | date) -> Anchor | date:
-    if isinstance(value, date) and not pd.isna(value):
-        return value.date() if isinstance(value, datetime) else value
-    if isinstance(value, str):
-        if value in (Anchor.START, Anchor.END):
-            return Anchor(value)
-        try:
-            return date.fromisoformat(value)
-        except ValueError as exc:
-            raise ValueError(
-                "Expected start, end or an ISO anchor date"
-            ) from exc
-    raise ValueError("Expected start, end or an anchor date")
-
-
-def _holding_periods(
-    schedule: pd.DataFrame,
-    first_period_months: int,
-) -> pd.DataFrame:
-    """The outgoing contract owns its roll session through the close."""
-    dates = schedule.roll_date
-    first = dates.iloc[0] - pd.DateOffset(months=first_period_months)
-    switches = (dates + pd.Timedelta(days=1)).tolist()
-    return pd.DataFrame(
-        {
-            "contract_id": [schedule.front_id.iloc[0], *schedule.back_id],
-            "period_index": np.arange(len(dates) + 1),
-            "start_inclusive": [first, *switches],
-            "end_exclusive": [*switches, pd.NaT],
-        }
-    )
-
-
-def _offsets(
-    schedule: pd.DataFrame,
-    adjustment: Adjustment,
-    anchor: Anchor | date,
-    bar_dates: pd.Series,
-) -> np.ndarray:
-    """Keep the anchor contract unchanged and adjust in both directions."""
-    if isinstance(anchor, date) and not bar_dates.empty:
-        endpoints = bar_dates.take([0, -1])
-        first, last = pd.to_datetime(endpoints).dt.date.tolist()
-        if anchor < first:
-            anchor = Anchor.START
-        elif anchor > last:
-            anchor = Anchor.END
-    if isinstance(anchor, date):
-        # A roll at today's close still belongs to the outgoing contract.
-        pivot = int(
-            schedule.roll_date.searchsorted(pd.Timestamp(anchor), side="left")
-        )
-    else:
-        pivot = 0 if anchor == Anchor.START else len(schedule)
-    if adjustment == Adjustment.ADDITIVE:
-        deltas = schedule.delta.to_numpy(dtype=float)
-        if not np.isfinite(deltas).all():
-            raise ValueError("Additive rolls require finite deltas")
-        return np.r_[
-            deltas[:pivot][::-1].cumsum()[::-1],
-            0.0,
-            -deltas[pivot:].cumsum(),
-        ]
-    elif adjustment == Adjustment.MULTIPLICATIVE:
-        factors = schedule.factor.to_numpy(dtype=float)
-        if not np.isfinite(factors).all() or (factors <= 0).any():
-            raise ValueError(
-                "Multiplicative rolls require positive finite factors"
-            )
-        return np.r_[
-            factors[:pivot][::-1].cumprod()[::-1],
-            1.0,
-            1.0 / factors[pivot:].cumprod(),
-        ]
-    return np.zeros(len(schedule) + 1)
-
-
-def get_rolled_series(
-    root: str,
-    series_number: int = 1,
-    name: str | None = None,
-    *,
-    adjustment: Adjustment | str = Adjustment.ADDITIVE,
-    anchor: Anchor | str | date = Anchor.END,
-    first_period_months: int | None = None,
-    rolls: pd.DataFrame | None = None,
-    bars: pd.DataFrame | None = None,
-) -> pd.DataFrame:
-    """Select a schedule and return its continuous bars in trading order.
-
-    Omit name to pick the first schedule for this root and series number.
-    Supply frames directly or register the futures cache with CacheRegistry.
-    Bars need root, contract_id and exchange trading date (date). Intraday
-    bars may also carry a timestamp. All supplied frames remain unchanged.
-    Return the original bar prices with adjusted_close alongside close.
-    Anchor the full schedule to its first or last contract, or supply a
-    date to keep that holding unchanged. Dates outside the returned bars
-    use the corresponding schedule endpoint.
-    Start one cycle before the first roll (three months for ES, one for CL).
-    Keep the last incoming contract until its bars end or the next roll.
-    """
-    if type(series_number) is not int or not 1 <= series_number <= 10:
-        raise ValueError("series_number must be an integer from 1 to 10")
-    adjustment = Adjustment(adjustment)
-    anchor = _parse_anchor(anchor)
-    if root == "CL.Comdty" and adjustment == Adjustment.MULTIPLICATIVE:
-        raise ValueError("Use additive or unadjusted prices for CL.Comdty")
-
-    daily = "futures.daily.choweric"
-    if rolls is None:
-        dataset = CacheRegistry.instance().get_dataset(
-            "futures.reference.rolls"
-        )
-        if dataset is None:
-            raise ValueError("Register a futures cache or supply rolls")
-        dataset.refresh()
-        rolls = dataset.read_data()
-        provenance = dataset.read_provenance()
-        daily = provenance.get("daily_dataset", daily)
-    schedule = _select_schedule(rolls, root, series_number, name)
-    if first_period_months is None:
-        first_period_months = {"ES.Index": 3, "CL.Comdty": 1}.get(root)
-    if type(first_period_months) is not int or first_period_months < 1:
-        raise ValueError(
-            "Supply a positive first_period_months for this root"
-        )
-    periods = _holding_periods(schedule, first_period_months)
-    if bars is None:
-        source = CacheRegistry.instance().get_dataset(daily)
-        if source is None:
-            raise ValueError("Register a futures cache or supply bars")
-        source.refresh()
-        # Filter twice deliberately. Arrow prunes files regardless of the
-        # caller's DuckDB version. In tests, 1.0.0 pushed down root equality
-        # but missed a two-root IN filter. 1.4.3 pushed down both. The first
-        # release with the fix is unknown. Keep WHERE for all input paths,
-        # including caller-supplied frames that may contain multiple roots.
-        scan = source.pyarrow_dataset(filters=[("root", "=", root)])
-    else:
-        # Join only the keys to preserve caller dtypes and timestamps.
-        keys = bars.loc[:, ["root", "contract_id", "date"]].copy()
-        keys["bar_index"] = np.arange(len(bars))
-        keys["date"] = pd.to_datetime(keys["date"]).dt.normalize()
-        scan = pa.Table.from_pandas(keys, preserve_index=False)
-    with duckdb.connect() as db:
-        db.register("bars_to_roll", scan)
-        # Older DuckDB releases cannot scan pandas 3 string columns directly.
-        db.register(
-            "periods", pa.Table.from_pandas(periods, preserve_index=False)
-        )
-        query = db.sql(
-            """
-            SELECT b.*, p.period_index
-            FROM bars_to_roll b JOIN periods p ON b.contract_id = p.contract_id
-             AND b.date >= p.start_inclusive
-             AND (p.end_exclusive IS NULL OR b.date < p.end_exclusive)
-            WHERE b.root = ?
-            ORDER BY b.date
-            """,
-            params=[root],
-        )
-        result = query.to_arrow_table().to_pandas()
-    if bars is not None:
-        result = result.sort_values(["date", "bar_index"], ignore_index=True)
-    offsets = _offsets(schedule, adjustment, anchor, result["date"])
-    offset = offsets[result.pop("period_index").to_numpy()]
-    if bars is not None:
-        result = bars.iloc[result.bar_index.to_numpy()].reset_index(drop=True)
-    result["series_number"] = series_number
-    result["name"] = schedule["name"].iloc[0] if "name" in schedule else None
-    if adjustment == Adjustment.ADDITIVE:
-        result["adjusted_close"] = result["close"] + offset
-    elif adjustment == Adjustment.MULTIPLICATIVE:
-        result["adjusted_close"] = result["close"] * offset
-    else:
-        result["adjusted_close"] = result["close"]
-    if "timestamp" in result:
-        result = result.sort_values(["date", "timestamp"], ignore_index=True)
-    return result

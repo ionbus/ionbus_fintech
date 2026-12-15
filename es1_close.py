@@ -12,7 +12,12 @@ with app.setup:
     import pandas as pd
     from ionbus_parquet_cache import CacheRegistry
 
-    from futures_roll import Adjustment, Anchor, get_rolled_series
+    from futures_roll import (
+        Adjustment,
+        Anchor,
+        get_roll_info,
+        get_rolled_series,
+    )
 
 
 @app.cell
@@ -46,24 +51,25 @@ def _():
 @app.cell(hide_code=True)
 def _(anchor, anchor_date):
     mo.vstack([anchor_date] if anchor.value == "date" else [])
-    return
 
 
 @app.cell
-def _(
-    adjustment,
-    anchor,
-    anchor_date,
-    cache_dir,
-    root,
-    schedule,
-    series_number,
-):
-    CacheRegistry.instance(futures=cache_dir)
+def _(cache_dir: Path, root: str, schedule: str, series_number: int):
+    _registry = CacheRegistry.instance(futures=cache_dir)
+    _daily = _registry.get_dataset("futures.daily.choweric")
+    if _daily is None:
+        raise ValueError("Daily futures dataset is unavailable")
+    _daily.refresh()
+    daily = _daily.pyarrow_dataset()
+    roll_info = get_roll_info(root, series_number, schedule)
+    return daily, roll_info
+
+
+@app.cell
+def _(adjustment, anchor, anchor_date, daily, roll_info):
     prices = get_rolled_series(
-        root,
-        series_number,
-        schedule,
+        daily,
+        roll_info,
         adjustment=Adjustment(adjustment.value),
         anchor=(
             anchor_date.value
@@ -90,7 +96,6 @@ def _(prices, root, schedule, series_number):
         series use the nearer endpoint. Additive adjustment uses price
         gaps and multiplicative adjustment uses price ratios.
         """)
-    return
 
 
 @app.cell(hide_code=True)
@@ -114,7 +119,6 @@ def _(prices, root, series_number):
         hovermode="x unified",
     )
     mo.ui.plotly(fig)
-    return
 
 
 if __name__ == "__main__":
