@@ -1,9 +1,13 @@
 # Fill allocations
 
 `FillAllocator` tracks one order. Supply a whole-share quantity and a
-dictionary of positive relative weights. Fractions such as 0.4 and 0.6
+dictionary of positive, finite relative weights. Weights of 0.4 and 0.6
 work the same way as 40 and 60. In a tie, the earlier group in the
 dictionary gets the extra share.
+
+Use `int`, `float`, `Fraction` or `Decimal` values. Invalid weights,
+including booleans and numeric strings, raise `ValueError` with the
+group name and offending value.
 
 ```python
 from fill_allocator import FillAllocator
@@ -99,8 +103,8 @@ Rounding each group to the nearest share gives 0 / 1 / 1 / 12, a total
 of 14. Giving the last share to D minimizes the weighted error, even
 though D ends up about 1.09 shares above pro rata. We accept this
 tradeoff for Webster’s efficient, batch-independent allocation.
-`is_consistent` is `True` here
-because the counts match Webster’s result for 15 shares.
+`is_consistent` is `True` here because the counts match Webster’s result
+for 15 shares.
 
 ### Computing a batch and handling overfills
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import unittest
+from decimal import Decimal
 from fractions import Fraction
 from itertools import product
 from random import Random
+from typing import Any
 
 from fill_allocator import FillAllocator, _apportion
 
@@ -159,10 +161,34 @@ class FillAllocatorTests(unittest.TestCase):
                     self.assertEqual(order.add(size), expected)
                     self.assertEqual(order.filled, counts)
 
-    def test_rejects_boolean_weights(self) -> None:
-        for value in (True, False):
-            with self.assertRaisesRegex(TypeError, "weight.*B.*bool"):
-                FillAllocator(10, {"A": 1, "B": value})
+    def test_invalid_weights_identify_group_and_value(self) -> None:
+        invalid: list[Any] = [
+            True,
+            False,
+            "0.4",
+            "abc",
+            None,
+            0,
+            -1,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            Decimal("NaN"),
+            Decimal("Infinity"),
+            Fraction(-1, 2),
+            1j,
+        ]
+        for value in invalid:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as error:
+                    FillAllocator(10, {"A": 1, "B": value})
+                self.assertIn("weight for 'B'", str(error.exception))
+                self.assertIn(repr(value), str(error.exception))
+
+    def test_numeric_weights(self) -> None:
+        weights = {"A": 1, "B": 0.4, "C": Decimal("0.4"), "D": Fraction(2, 5)}
+        order = FillAllocator(22, weights)
+        self.assertEqual(order.targets, {"A": 10, "B": 4, "C": 4, "D": 4})
 
     def test_total_below_prior_fills(self) -> None:
         with self.assertRaisesRegex(ValueError, "prior fills"):

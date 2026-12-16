@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal
 from fractions import Fraction
 from heapq import heappop, heappush
 from math import floor, fsum, isfinite
@@ -100,7 +101,7 @@ class FillAllocator:
     def __init__(
         self,
         quantity: int,
-        weights: Mapping[str, float | Fraction],
+        weights: Mapping[str, float | Fraction | Decimal],
         *,
         filled: Mapping[str, int] | None = None,
     ) -> None:
@@ -114,13 +115,22 @@ class FillAllocator:
         self._groups = tuple(weights)
         self._weights: list[Fraction] = []
         for group, value in weights.items():
-            if isinstance(value, bool):
-                raise TypeError(
-                    f"The weight for {group!r} cannot be a boolean"
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float, Fraction, Decimal))
+                or (isinstance(value, float) and not isfinite(value))
+                or (isinstance(value, Decimal) and not value.is_finite())
+                or value <= 0
+            ):
+                raise ValueError(
+                    f"Expected a positive finite weight for {group!r}, "
+                    f"got {value!r}"
                 )
-            self._weights.append(Fraction(str(value)))
-        if any(w <= 0 for w in self._weights):
-            raise ValueError("Allocation weights must be positive")
+            self._weights.append(
+                Fraction(str(value))
+                if isinstance(value, float)
+                else Fraction(value)
+            )
         self._targets = _apportion(
             quantity, self._weights, [0] * len(weights)
         )
