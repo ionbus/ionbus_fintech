@@ -97,8 +97,9 @@ def _(prices, root, schedule_name, series_number):
         {prices.date.min():%d %b %Y} – {prices.date.max():%d %b %Y}
 
         The close follows the active contract. The anchor keeps the first,
-        last or selected date’s contract unchanged. Dates outside the
-        series use the nearer endpoint. Additive adjustment uses price
+        last or selected date’s contract unchanged. The roll schedule
+        determines the anchor even if the selected date has no bar.
+        Additive adjustment uses price
         gaps and multiplicative adjustment uses price ratios.
         """)
     return

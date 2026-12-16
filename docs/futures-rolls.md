@@ -339,7 +339,12 @@ Pass a date or an ISO string such as `"2010-01-04"` to keep the contract
 active on that date unchanged (additive offset 0 or multiplier 1).
 The outgoing contract owns the roll date. The incoming contract takes
 over the next calendar day, even on a weekend. Dates before the first
-returned bar use `Anchor.START`. Dates after the last use `Anchor.END`.
+holding use `Anchor.START`. Dates after the final holding use `Anchor.END`.
+
+Only `roll_info` determines the anchor. For example, if you anchor on
+January 4 and filter the bars to start on January 5, the January 4 holding
+still sets the price scale. Filtering bars leaves the adjusted prices
+on overlapping dates unchanged.
 
 Select both settings interactively in [the ES notebook](../es1_close.py).
 

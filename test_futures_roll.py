@@ -415,17 +415,38 @@ class SeriesTests(unittest.TestCase):
             weekend.adjusted_close.tolist(), [111, 18, 50, 51, 4, 5, 9]
         )
 
-    def test_dates_outside_returned_bars_use_schedule_endpoints(self) -> None:
-        for data, when, endpoint in [
-            (self.data, date(2025, 3, 12), Anchor.START),
-            (self.data, date(2025, 12, 2), Anchor.END),
-            (self.data.iloc[3:6], date(2025, 6, 12), Anchor.START),
-            (self.data.iloc[3:6], date(2025, 6, 17), Anchor.END),
+    def test_anchor_is_independent_of_bar_filters(self) -> None:
+        source = dataset(self.data)
+        start, end = date(2025, 6, 13), date(2025, 6, 16)
+        sliced = source.filter(
+            (ds.field("date") >= start) & (ds.field("date") <= end)
+        )
+        for method in (Adjustment.ADDITIVE, Adjustment.MULTIPLICATIVE):
+            for when in (date(2025, 6, 12), date(2025, 6, 17)):
+                with self.subTest(method=method, anchor=when):
+                    full = get_rolled_series(
+                        source, self.rolls, adjustment=method, anchor=when
+                    )
+                    expected = full.loc[full.date.between(start, end)]
+                    actual = get_rolled_series(
+                        sliced, self.rolls, adjustment=method, anchor=when
+                    )
+                    pd.testing.assert_frame_equal(
+                        actual,
+                        expected.reset_index(drop=True),
+                        check_exact=True,
+                    )
+
+    def test_dates_outside_schedule_use_endpoints(self) -> None:
+        rolls = self.rolls.copy()
+        rolls.loc[3, "end_inclusive"] = "2025-12-31"
+        source = dataset(self.data)
+        for when, endpoint in [
+            (date(2024, 12, 13), Anchor.START),
+            (date(2026, 1, 1), Anchor.END),
         ]:
-            actual = get_rolled_series(dataset(data), self.rolls, anchor=when)
-            expected = get_rolled_series(
-                dataset(data), self.rolls, anchor=endpoint
-            )
+            actual = get_rolled_series(source, rolls, anchor=when)
+            expected = get_rolled_series(source, rolls, anchor=endpoint)
             pd.testing.assert_frame_equal(actual, expected)
 
     def test_inclusive_calendar_boundaries(self) -> None:
@@ -527,7 +548,9 @@ class SeriesTests(unittest.TestCase):
         data = bars(("2025-03-17", "M", 2), ("2025-03-17", "M", 1)).assign(
             timestamp=pd.to_datetime(["2025-03-17 09:30", "2025-03-16 18:00"])
         )
-        result = get_rolled_series(dataset(data), self.rolls.iloc[:2])
+        result = get_rolled_series(
+            dataset(data), self.rolls.iloc[:2], timestamp_column="timestamp"
+        )
         self.assertEqual(result.close.tolist(), [1, 2])
         self.assertEqual(
             result.timestamp.tolist(), data.timestamp.tolist()[::-1]
@@ -535,6 +558,7 @@ class SeriesTests(unittest.TestCase):
         result = get_rolled_series(
             dataset(data.assign(open=3, high=4, low=1, settle=2)),
             self.rolls,
+            timestamp_column="timestamp",
         )
         self.assertEqual(result.close.tolist(), [1, 2])
         self.assertEqual(result.adjusted_close.tolist(), [9, 10])
@@ -543,6 +567,27 @@ class SeriesTests(unittest.TestCase):
             [3, 4, 1, 2],
         )
         self.assertEqual(data.close.tolist(), [2, 1])
+
+    def test_custom_timestamp_column(self) -> None:
+        root = "Bob's Index"
+        column = 'Trade "Time"'
+        data = bars(
+            ("2025-03-18", "M", 3),
+            ("2025-03-17", "M", 2),
+            ("2025-03-17", "M", 1),
+        ).assign(root=root, timestamp=[1, 2, 3])
+        data[column] = pd.to_datetime(
+            ["2025-03-18 09:30", "2025-03-17 09:30", "2025-03-16 18:00"]
+        )
+        source = dataset(data)
+        schedule = self.rolls.assign(root=root)
+        result = get_rolled_series(source, schedule, timestamp_column=column)
+        self.assertEqual(result.close.tolist(), [1, 2, 3])
+        self.assertEqual(result.timestamp.tolist(), [3, 2, 1])
+        with self.assertRaisesRegex(ValueError, "missing_time"):
+            get_rolled_series(
+                source, schedule, timestamp_column="missing_time"
+            )
 
     def test_bad_chain_and_invalid_ratios(self) -> None:
         with self.assertRaisesRegex(ValueError, "continuous"):
@@ -553,9 +598,53 @@ class SeriesTests(unittest.TestCase):
                 self.rolls.assign(factor=-1),
                 adjustment="multiplicative",
             )
-        with self.assertRaisesRegex(ValueError, "CL.Comdty"):
-            get_rolled_series(
-                dataset(self.data),
-                self.rolls.assign(root="CL.Comdty"),
-                adjustment="multiplicative",
+
+    def test_valid_ratios_for_crude(self) -> None:
+        result = get_rolled_series(
+            dataset(self.data.assign(root="CL.Comdty")),
+            self.rolls.assign(root="CL.Comdty"),
+            adjustment="multiplicative",
+        )
+        self.assertEqual(result.adjusted_close.iloc[0], 1.25)
+
+    def test_reciprocal_factor_limit(self) -> None:
+        source = dataset(self.data)
+        for ratio in (4.0, 0.25):
+            periods = self.rolls.iloc[:2].assign(
+                factor=[ratio, None], front_price=1, back_price=ratio
             )
+            with self.assertRaisesRegex(
+                ValueError, "H to M on 2025-03-14.*front_price"
+            ):
+                get_rolled_series(
+                    source, periods, adjustment="multiplicative"
+                )
+            custom = get_rolled_series(
+                source, periods, adjustment="multiplicative", extreme_factor=4
+            )
+            override = get_rolled_series(
+                source,
+                periods,
+                adjustment="multiplicative",
+                allow_extreme_factors=True,
+            )
+            self.assertEqual(custom.adjusted_close.iloc[0], ratio)
+            pd.testing.assert_frame_equal(custom, override)
+        for invalid in (0.5, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "extreme_factor"):
+                get_rolled_series(
+                    source,
+                    self.rolls,
+                    adjustment="multiplicative",
+                    extreme_factor=invalid,
+                )
+
+    def test_override_still_requires_positive_finite_ratios(self) -> None:
+        for ratio in (-1.0, 0.0, float("inf"), float("nan")):
+            with self.assertRaisesRegex(ValueError, "positive finite"):
+                get_rolled_series(
+                    dataset(self.data),
+                    self.rolls.assign(factor=ratio),
+                    adjustment="multiplicative",
+                    allow_extreme_factors=True,
+                )
