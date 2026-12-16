@@ -32,6 +32,9 @@ def _apportion(
     lower: list[int],
 ) -> list[int]:
     """Compute Webster counts for a cumulative total with fixed prior fills."""
+    if total < sum(lower):
+        raise ValueError("Total cannot be less than prior fills")
+
     # The continuous optimum is max(lower[i], scale * weights[i]).
     # Freeze groups ahead of that level in descending fill-ratio order.
     # Each removal lowers the scale, so one sorted pass suffices.
@@ -49,7 +52,7 @@ def _apportion(
         scale = remaining / weight
 
     # Rounding selects every marginal share costing at most 2 * scale.
-    # Correct at most half a share per group in aggregate.
+    # Each rounding error is at most 0.5, so |residual| <= len(weights) / 2.
     counts = [
         max(n, floor(w * scale + Fraction(1, 2)))
         for n, w in zip(lower, weights, strict=True)
@@ -97,25 +100,29 @@ class FillAllocator:
     def __init__(
         self,
         quantity: int,
-        allocations: Mapping[str, float | Fraction],
+        weights: Mapping[str, float | Fraction],
         *,
         filled: Mapping[str, int] | None = None,
     ) -> None:
         if type(quantity) is not int or quantity <= 0:
             raise ValueError("quantity must be a positive whole number")
-        if not allocations or any(
-            not isinstance(key, str) or not key.strip() for key in allocations
+        if not weights or any(
+            not isinstance(key, str) or not key.strip() for key in weights
         ):
             raise ValueError("Supply at least one nonempty group name")
         self._quantity = quantity
-        self._groups = tuple(allocations)
-        self._weights = [
-            Fraction(str(value)) for value in allocations.values()
-        ]
+        self._groups = tuple(weights)
+        self._weights: list[Fraction] = []
+        for group, value in weights.items():
+            if isinstance(value, bool):
+                raise TypeError(
+                    f"The weight for {group!r} cannot be a boolean"
+                )
+            self._weights.append(Fraction(str(value)))
         if any(w <= 0 for w in self._weights):
             raise ValueError("Allocation weights must be positive")
         self._targets = _apportion(
-            quantity, self._weights, [0] * len(allocations)
+            quantity, self._weights, [0] * len(weights)
         )
         self._initial = self._counts(filled or {})
         self._filled = self._initial.copy()

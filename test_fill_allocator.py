@@ -6,8 +6,9 @@ import json
 import unittest
 from fractions import Fraction
 from itertools import product
+from random import Random
 
-from fill_allocator import FillAllocator
+from fill_allocator import FillAllocator, _apportion
 
 
 def exhaustive(
@@ -132,6 +133,40 @@ class FillAllocatorTests(unittest.TestCase):
                 )
                 self.assertEqual(order.filled, counts)
                 order = FillAllocator.from_state(order.to_state())
+
+    def test_random_batches_match_webster_sequence(self) -> None:
+        rng = Random(1729)
+        for case in range(150):
+            weights = {
+                f"group_{i}": Fraction(rng.randint(1, 50), rng.randint(1, 10))
+                for i in range(rng.randint(2, 30))
+            }
+            counts = {
+                g: rng.randint(0, 10) if case % 2 else 0 for g in weights
+            }
+            order = FillAllocator(50, weights=weights, filled=counts.copy())
+            for _ in range(4):
+                size = rng.randint(1, 30)
+                expected = dict.fromkeys(weights, 0)
+                for _ in range(size):
+                    winner = min(
+                        weights,
+                        key=lambda g: (2 * counts[g] + 1) / weights[g],
+                    )
+                    counts[winner] += 1
+                    expected[winner] += 1
+                with self.subTest(case=case, size=size):
+                    self.assertEqual(order.add(size), expected)
+                    self.assertEqual(order.filled, counts)
+
+    def test_rejects_boolean_weights(self) -> None:
+        for value in (True, False):
+            with self.assertRaisesRegex(TypeError, "weight.*B.*bool"):
+                FillAllocator(10, {"A": 1, "B": value})
+
+    def test_total_below_prior_fills(self) -> None:
+        with self.assertRaisesRegex(ValueError, "prior fills"):
+            _apportion(3, [Fraction(1), Fraction(1)], [2, 2])
 
     def test_zero_target_can_receive_overfill(self) -> None:
         order = FillAllocator(3, {"large": 100, "small": 1})

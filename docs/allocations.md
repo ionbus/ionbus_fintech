@@ -9,7 +9,7 @@ dictionary gets the extra share.
 from fill_allocator import FillAllocator
 
 weights = {"Alpha": 40, "Beta": 30, "Gamma": 20, "Delta": 10}
-order = FillAllocator(quantity=10_000, allocations=weights)
+order = FillAllocator(quantity=10_000, weights=weights)
 
 first = order.add(4_003, price=50.25)
 # {"Alpha": 1601, "Beta": 1201, "Gamma": 801, "Delta": 400}
@@ -82,6 +82,26 @@ Splitting a batch just changes where we pause in that order. The tradeoff
 is that the same percentage error matters more for a larger group, while
 a one-share deviation still matters more for a smaller group.
 
+### How far can a group be from pro rata?
+
+Webster does **not** guarantee that every group stays within one share
+of its exact proportional allocation. This can happen with lopsided
+weights. For example, consider 15 shares split among four groups.
+
+| Group | Weight | Pro rata | Assigned |
+| --- | ---: | ---: | ---: |
+| A | 1 | 0.44 | 0 |
+| B | 3 | 1.32 | 1 |
+| C | 3 | 1.32 | 1 |
+| D | 27 | 11.91 | 13 |
+
+Rounding each group to the nearest share gives 0 / 1 / 1 / 12, a total
+of 14. Giving the last share to D minimizes the weighted error, even
+though D ends up about 1.09 shares above pro rata. We accept this
+tradeoff for Webster’s efficient, batch-independent allocation.
+`is_consistent` is `True` here
+because the counts match Webster’s result for 15 shares.
+
 ### Computing a batch and handling overfills
 
 The allocator computes the cumulative split directly. It holds groups
@@ -147,5 +167,24 @@ At 120 shares the order is overfilled, yet the split matches Webster
 for that total. Even while `is_consistent` is `False`, splitting future
 fills into batches gives the same final counts from the same starting
 allocation.
+
+## Changing an order
+
+Each allocator has a fixed order quantity and fixed weights. If either
+changes, create a new allocator. Pass the original allocator’s `filled`
+counts to preserve shares already assigned.
+
+```python
+original = FillAllocator(10_000, {"A": 60, "B": 40})
+original.add(4_000, price=50.25)
+
+revised = FillAllocator(10_000, {"A": 50, "B": 50}, filled=original.filled)
+assert revised.add(800) == {"A": 0, "B": 800}
+assert revised.filled == {"A": 2_400, "B": 2_400}
+```
+
+Keep the original allocator or its saved state for earlier batches and
+prices. The new allocator’s `average_prices` includes only priced fills
+recorded after the change.
 
 [Back to IonBus Fintech](../README.md)
