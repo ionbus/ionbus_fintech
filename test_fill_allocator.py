@@ -1,0 +1,150 @@
+"""Independent checks of whole-share allocation and restart behavior."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from fractions import Fraction
+from itertools import product
+
+from fill_allocator import FillAllocator
+
+
+def exhaustive(
+    weights: tuple[int, ...],
+    prior: tuple[int, ...],
+    batch: int,
+    *,
+    capped: bool,
+) -> tuple[int, ...]:
+    """Try every split of a small batch, breaking ties by group order."""
+    target = Fraction(sum(prior) + batch, sum(weights))
+    choices = []
+    for a in range(batch + 1):
+        for b in range(batch - a + 1):
+            split = (a, b, batch - a - b)
+            final = [x + y for x, y in zip(prior, split, strict=True)]
+            if capped and any(
+                x > w for x, w in zip(final, weights, strict=True)
+            ):
+                continue
+            error = sum(
+                (Fraction(x, w) - target) ** 2
+                for x, w in zip(final, weights, strict=True)
+            )
+            choices.append((error, tuple(-x for x in split), split))
+    return min(choices)[2]
+
+
+class FillAllocatorTests(unittest.TestCase):
+    def test_batches_and_completion(self) -> None:
+        allocator = FillAllocator(
+            10_000, {"A": 0.4, "B": 0.3, "C": 0.2, "D": 0.1}
+        )
+        self.assertEqual(
+            allocator.add(4003), {"A": 1601, "B": 1201, "C": 801, "D": 400}
+        )
+        self.assertEqual(
+            allocator.add(997), {"A": 399, "B": 299, "C": 199, "D": 100}
+        )
+        self.assertEqual(allocator.total_filled, 5000)
+        allocator.add(5000)
+        self.assertEqual(allocator.filled, allocator.targets)
+
+    def test_round_up_down_and_ordered_ties(self) -> None:
+        groups = {"Z": 1, "B": 1, "A": 1}
+        self.assertEqual(
+            FillAllocator(10, groups).targets, {"Z": 4, "B": 3, "A": 3}
+        )
+        self.assertEqual(
+            FillAllocator(11, groups).targets, {"Z": 4, "B": 4, "A": 3}
+        )
+        # Both ideals end in .5. The last group loses a rounded share.
+        self.assertEqual(
+            FillAllocator(1, {"Z": 1, "A": 1}).targets, {"Z": 1, "A": 0}
+        )
+        allocator = FillAllocator(300, groups)
+        self.assertEqual(allocator.add(1), {"Z": 1, "B": 0, "A": 0})
+        self.assertEqual(allocator.add(1), {"Z": 0, "B": 1, "A": 0})
+        self.assertEqual(allocator.add(1), {"Z": 0, "B": 0, "A": 1})
+
+    def test_fractional_targets_against_exhaustive_search(self) -> None:
+        for weights in product(range(1, 4), repeat=3):
+            for quantity in range(1, 9):
+                allocator = FillAllocator(
+                    quantity, dict(zip("ABC", weights, strict=True))
+                )
+                self.assertEqual(
+                    tuple(allocator.targets.values()),
+                    exhaustive(weights, (0, 0, 0), quantity, capped=False),
+                )
+                self.assertEqual(allocator.add(quantity), allocator.targets)
+
+    def test_every_small_batch_against_exhaustive_search(self) -> None:
+        for weights in [(2, 3, 5), (1, 1, 8), (3, 3, 3)]:
+            for prior in product(*(range(w + 1) for w in weights)):
+                for size in range(1, sum(weights) - sum(prior) + 1):
+                    allocator = FillAllocator(
+                        sum(weights),
+                        dict(zip("ABC", weights, strict=True)),
+                        filled=dict(zip("ABC", prior, strict=True)),
+                    )
+                    self.assertEqual(
+                        tuple(allocator.add(size).values()),
+                        exhaustive(weights, prior, size, capped=True),
+                        (weights, prior, size),
+                    )
+
+    def test_crossing_and_repeated_overfills(self) -> None:
+        allocator = FillAllocator(10, {"Z": 1, "A": 1, "B": 1})
+        allocator.add(9)
+        self.assertEqual(sum(allocator.add(2).values()), 2)
+        self.assertEqual(allocator.filled, {"Z": 5, "A": 3, "B": 3})
+        allocator.add(1)
+        allocator.add(1)
+        self.assertEqual(allocator.filled, {"Z": 5, "A": 4, "B": 4})
+        allocator = FillAllocator(10, {"A": 7, "B": 3})
+        self.assertEqual(allocator.add(20), {"A": 14, "B": 6})
+
+    def test_prices_and_json_restart(self) -> None:
+        allocator = FillAllocator(100, {"Z": 1, "A": 1}, filled={"Z": 2})
+        batch = allocator.add(2, price=10)
+        self.assertEqual(batch, {"Z": 0, "A": 2})
+        batch["A"] = 999
+        self.assertEqual(allocator.average_prices, {"Z": None, "A": 10})
+        allocator.add(2)
+        allocator.add(4, price=16)
+        self.assertEqual(allocator.average_prices, {"Z": 16, "A": 13})
+        state = json.loads(json.dumps(allocator.to_state(), sort_keys=True))
+        restored = FillAllocator.from_state(state)
+        self.assertEqual(restored.fills, allocator.fills)
+        self.assertEqual(restored.filled, allocator.filled)
+        self.assertEqual(restored.average_prices, allocator.average_prices)
+        self.assertEqual(restored.add(1), {"Z": 1, "A": 0})
+        self.assertEqual(restored.add(100), {"Z": 50, "A": 50})
+        restarted = FillAllocator(
+            100, {"Z": 1, "A": 1}, filled=restored.filled
+        )
+        self.assertEqual(restarted.add(5), restored.add(5))
+
+    def test_invalid_inputs_leave_state_unchanged(self) -> None:
+        for weights in ({}, {"A": -1}, {"A": 0}, {"A": float("nan")}):
+            with self.assertRaises(ValueError):
+                FillAllocator(100, weights)
+        for initial in ({"A": -1}, {"B": 2}):
+            with self.assertRaises(ValueError):
+                FillAllocator(100, {"A": 1}, filled=initial)
+        allocator = FillAllocator(100, {"A": 1})
+        for size in (0, -1, True):
+            with self.assertRaises(ValueError):
+                allocator.add(size)
+        with self.assertRaises(ValueError):
+            allocator.add(1, price=float("inf"))
+        self.assertEqual(allocator.total_filled, 0)
+        self.assertEqual(allocator.fills, [])
+
+    def test_large_order(self) -> None:
+        allocator = FillAllocator(10**12, {"A": 3, "B": 1})
+        self.assertEqual(
+            allocator.add(10**11), {"A": 75_000_000_000, "B": 25_000_000_000}
+        )
