@@ -6,6 +6,7 @@ __generated_with = "0.25.2"
 app = marimo.App(width="full")
 
 with app.setup:
+    import datetime as dt
     from pathlib import Path
 
     import marimo as mo
@@ -25,8 +26,8 @@ def _():
     cache_dir = Path.home() / "data" / "futures_parquet_cache"
     root = "ES.Index"
     series_number = 1
-    schedule = "Charles 1"
-    return cache_dir, root, schedule, series_number
+    schedule_name = "Charles 1"
+    return cache_dir, root, schedule_name, series_number
 
 
 @app.cell(hide_code=True)
@@ -55,19 +56,20 @@ def _(anchor, anchor_date):
 
 
 @app.cell
-def _(cache_dir, root, schedule, series_number):
+def _(cache_dir, root, schedule_name, series_number):
     _registry = CacheRegistry.instance(futures=cache_dir)
     _daily = _registry.get_dataset("futures.daily.choweric")
     if _daily is None:
         raise ValueError("Daily futures dataset is unavailable")
     _daily.refresh()
     daily = _daily.pyarrow_dataset()
-    roll_info = get_roll_info(root, series_number, schedule)
+    roll_info = get_roll_info(root, series_number, schedule_name)
     return daily, roll_info
 
 
 @app.cell
 def _(adjustment, anchor, anchor_date, daily, roll_info):
+    before = dt.datetime.now()
     prices = get_rolled_series(
         daily,
         roll_info,
@@ -78,6 +80,8 @@ def _(adjustment, anchor, anchor_date, daily, roll_info):
             else Anchor(anchor.value)
         ),
     )
+    duration = (dt.datetime.now()-before).total_seconds()
+    print(f"{duration:.3f} seconds")
     prices["date"] = pd.to_datetime(prices["date"])
     if prices.empty or not prices.date.is_unique:
         raise ValueError("Expected one active contract per trading date")
@@ -85,11 +89,11 @@ def _(adjustment, anchor, anchor_date, daily, roll_info):
 
 
 @app.cell(hide_code=True)
-def _(prices, root, schedule, series_number):
+def _(prices, root, schedule_name, series_number):
     mo.md(f"""
         # {root} {series_number} · Close vs. adjusted close
 
-        **{schedule}** · {len(prices):,} daily bars ·
+        **{schedule_name}** · {len(prices):,} daily bars ·
         {prices.date.min():%d %b %Y} – {prices.date.max():%d %b %Y}
 
         The close follows the active contract. The anchor keeps the first,

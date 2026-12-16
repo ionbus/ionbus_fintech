@@ -141,8 +141,9 @@ def holding_periods_from_events(
 ) -> pd.DataFrame:
     """Convert one chronological event chain into explicit holdings."""
     if events.empty:
+        dates = pd.Series(index=events.index, dtype="datetime64[ns]")
         return events.assign(
-            contract_id=None, start_inclusive=pd.NaT, end_inclusive=pd.NaT
+            contract_id=None, start_inclusive=dates, end_inclusive=dates
         )
     dates = pd.to_datetime(events.roll_date).dt.normalize()
     if (
