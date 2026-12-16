@@ -219,15 +219,31 @@ class FillAllocatorTests(unittest.TestCase):
         other = FillAllocator(10, groups, filled={"A": 1})
         self.assertFalse(other.is_consistent)
 
-    def test_prices_and_json_restart(self) -> None:
+    def test_incomplete_prices(self) -> None:
+        order = FillAllocator(10, {"A": 1, "B": 1})
+        order.add(1, price=0)
+        self.assertEqual(order.average_prices, {"A": 0, "B": None})
+        order.add(1)
+        missing = {"A": None, "B": None}
+        self.assertEqual(order.average_prices, missing)
+        restored = FillAllocator.from_state(order.to_state())
+        restored.add(2, price=12)
+        self.assertEqual(restored.average_prices, missing)
+
+    def test_initial_counts_have_no_prices(self) -> None:
         allocator = FillAllocator(100, {"Z": 1, "A": 1}, filled={"Z": 2})
         batch = allocator.add(2, price=10)
         self.assertEqual(batch, {"Z": 0, "A": 2})
+        self.assertEqual(allocator.average_prices, {"Z": None, "A": None})
+
+    def test_prices_and_json_restart(self) -> None:
+        allocator = FillAllocator(100, {"Z": 1, "A": 1})
+        batch = allocator.add(2, price=10)
         batch["A"] = 999
-        self.assertEqual(allocator.average_prices, {"Z": None, "A": 10})
-        allocator.add(2)
+        self.assertEqual(allocator.average_prices, {"Z": 10, "A": 10})
+        self.assertEqual(allocator.fills[0]["allocations"]["A"], 1)
         allocator.add(4, price=16)
-        self.assertEqual(allocator.average_prices, {"Z": 16, "A": 13})
+        self.assertEqual(allocator.average_prices, {"Z": 14, "A": 14})
         state = json.loads(json.dumps(allocator.to_state(), sort_keys=True))
         restored = FillAllocator.from_state(state)
         self.assertEqual(restored.fills, allocator.fills)

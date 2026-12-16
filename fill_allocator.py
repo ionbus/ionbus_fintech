@@ -188,19 +188,22 @@ class FillAllocator:
 
     @property
     def average_prices(self) -> dict[str, float | None]:
-        """Share-weighted mean by group, using only fills with a price."""
-        result: dict[str, float | None] = {}
-        for group in self._groups:
-            priced = [
-                (f["allocations"][group], f["price"])
-                for f in self._fills
-                if f["price"] is not None
-            ]
-            shares = sum(n for n, _ in priced)
-            result[group] = (
-                fsum(n * p for n, p in priced) / shares if shares else None
+        """Return group averages only when every share has a price."""
+        priced = [
+            (f["allocations"], f["price"])
+            for f in self._fills
+            if f["price"] is not None
+        ]
+        if any(self._initial) or len(priced) != len(self._fills):
+            return dict.fromkeys(self._groups)
+        return {
+            group: (
+                fsum(batch[group] * price for batch, price in priced) / shares
+                if shares
+                else None
             )
-        return result
+            for group, shares in self.filled.items()
+        }
 
     def add(
         self, quantity: int, price: float | None = None

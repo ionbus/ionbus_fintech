@@ -27,9 +27,12 @@ print(order.filled)
 
 Each `add()` returns just that batch, including zero quantities. It
 preserves all prior assignments. To keep execution prices distinct, call
-`add()` once per price. `fills` records each batch and `average_prices`
-reports each group's share-weighted average across priced fills only.
-A group with no priced shares has an average of `None`.
+`add()` once per price. `fills` records each batch.
+
+`average_prices` reports each group's share-weighted average when every
+fill has a price. A group with no shares gets `None`. If any batch lacks
+a price, **all groups get `None`**, even after later priced fills. A
+price of zero counts as a price.
 
 ## Why we use Webster’s method
 
@@ -188,7 +191,8 @@ assert revised.filled == {"A": 2_400, "B": 2_400}
 ```
 
 Keep the original allocator or its saved state for earlier batches and
-prices. The new allocator’s `average_prices` includes only priced fills
-recorded after the change.
+prices. Passing any nonzero counts through `filled=` leaves the new
+allocator without prices for those shares, so `average_prices` returns
+`None` for every group.
 
 [Back to IonBus Fintech](../README.md)
