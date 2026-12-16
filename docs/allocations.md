@@ -27,29 +27,84 @@ preserves all prior assignments. To keep execution prices distinct, call
 reports each group's share-weighted average across priced fills only.
 A group with no priced shares has an average of `None`.
 
-## Whole-share allocation
+## Why we use Webster’s method
 
-The allocator first sets integer `targets` using the requested weights.
-For example, equal weights on 10 shares give 4, 3 and 3. Each batch
-minimizes the sum of squared differences between each group's cumulative
-fill percentage and the whole order's fill percentage. At 5,000 of
-10,000 shares, the goal is for every group to be 50% filled.
+**Batching should never change who gets the shares.** For the same
+starting counts, weights and group order, six shares in one call must
+give the same cumulative result as five shares followed by one. This
+guarantee applies to quantities. Group average prices can still depend
+on which executions were combined.
 
-The calculation starts with fractional quantities, accounting for shares
-already assigned. It adds 0.5 and truncates each quantity. If the sum is
-off, it adds or removes a share wherever that gives the lowest squared
-error, repeating until the quantities balance. A group with a zero
-target receives no shares during the original order.
+Consider an 11-share order with weights 3, 3 and 5. Minimizing each
+group’s squared percentage error equally gives 1 / 1 / 3 at five shares
+and 2 / 2 / 2 at six. Moving between those two results would require
+taking a share back from the third group.
 
-A batch crossing the order quantity completes the targets first.
-The allocator distributes cumulative excess shares using the original
-weights, so prior overfills count toward subsequent allocations.
+Webster’s method (also called Sainte-Laguë) weights each squared
+percentage error by the group’s target size. This gives the following
+sequence, with ties resolved in dictionary order.
+
+| Total filled | A | B | C | Who received the last share? |
+| ---: | ---: | ---: | ---: | --- |
+| 4 | 1 | 1 | 2 | C |
+| 5 | 2 | 1 | 2 | A |
+| 6 | 2 | 2 | 2 | B |
+| 7 | 2 | 2 | 3 | C |
+
+```python
+split = FillAllocator(11, {"A": 3, "B": 3, "C": 5})
+assert split.add(5) == {"A": 2, "B": 1, "C": 2}
+assert split.add(1) == {"A": 0, "B": 1, "C": 0}
+
+single = FillAllocator(11, {"A": 3, "B": 3, "C": 5})
+assert single.add(6) == split.filled == {"A": 2, "B": 2, "C": 2}
+```
+
+### Why the sequence is independent of batch size
+
+Let $Q$ be the order quantity, $q_i$ each group’s **unrounded**
+proportional target, $x_i$ its assigned shares and $t$ the total filled.
+Webster minimizes the weighted error
+
+$$
+\sum_i q_i \left(\frac{x_i}{q_i} - \frac{t}{Q}\right)^2.
+$$
+
+For a fixed total, expanding the square leaves only
+$\sum_i x_i^2/q_i$ dependent on the split. Giving the next share to
+group $i$ increases that expression by $(2x_i+1)/q_i$. The group with
+the lowest cost wins. Since every target is proportional to its original
+weight, the allocator can use the supplied weights directly.
+
+Each group’s successive costs increase and depend only on its own count
+and weight. The cheapest available shares therefore follow a fixed order.
+Splitting a batch just changes where we pause in that order. The tradeoff
+is that the same percentage error matters more for a larger group, while
+a one-share deviation still matters more for a smaller group.
+
+### Computing a batch and handling overfills
+
+The allocator computes the cumulative split directly. It holds groups
+already ahead at their existing counts, rescales the remaining weights
+and rounds half up. If the counts fall short, it adds the cheapest next
+shares. If they exceed the total, it removes the costliest newly assigned
+shares, resolving ties in reverse group order. Prior fills are always
+preserved. For $n$ groups this takes $O(n \log n)$ arithmetic operations
+without looping over every share.
+
+`targets` shows the whole-share split at the requested quantity starting
+from zero. The original weights still determine every fill, including
+overfills. For a 10-share order split equally three ways, the counts
+progress from 4 / 3 / 3 at ten shares to 4 / 4 / 3 at eleven and 4 / 4 / 4
+at twelve. One batch of twelve produces the same result.
 
 ## Resuming an order
 
 To resume from known allocations, pass `filled=` with cumulative share
 counts. Missing groups start at zero. Keep the original group order for
-tie-breaking. These initial counts have no price history.
+tie-breaking. These initial counts have no price history. Counts above a
+group target or the order quantity are accepted. The allocator preserves
+them and applies Webster’s rule to future shares from that starting point.
 
 ```python
 resumed = FillAllocator(10_000, weights, filled=order.filled)
@@ -65,5 +120,32 @@ import json
 saved = json.dumps(order.to_state())
 restored = FillAllocator.from_state(json.loads(saved))
 ```
+
+### Checking a resumed allocation
+
+`order.is_consistent` is `True` when allocating `order.total_filled` shares
+from zero with the same weights and tie order would give exactly the
+current group counts. This read-only property checks cumulative counts
+only. It does not audit individual batches or prices.
+
+For example, suppose A already has 60 shares of a 100-share order split
+equally between A and B. The allocator keeps A’s shares and gives B the
+next 40. The order is now fully filled, but the split is still 60 / 40.
+
+```python
+uneven = FillAllocator(100, {"A": 1, "B": 1}, filled={"A": 60})
+assert not uneven.is_consistent
+assert uneven.add(40) == {"A": 0, "B": 40}
+assert not uneven.is_consistent
+
+uneven.add(20)
+assert uneven.filled == {"A": 60, "B": 60}
+assert uneven.is_consistent
+```
+
+At 120 shares the order is overfilled, yet the split matches Webster
+for that total. Even while `is_consistent` is `False`, splitting future
+fills into batches gives the same final counts from the same starting
+allocation.
 
 [Back to IonBus Fintech](../README.md)

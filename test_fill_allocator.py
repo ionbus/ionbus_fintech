@@ -14,8 +14,6 @@ def exhaustive(
     weights: tuple[int, ...],
     prior: tuple[int, ...],
     batch: int,
-    *,
-    capped: bool,
 ) -> tuple[int, ...]:
     """Try every split of a small batch, breaking ties by group order."""
     target = Fraction(sum(prior) + batch, sum(weights))
@@ -24,12 +22,8 @@ def exhaustive(
         for b in range(batch - a + 1):
             split = (a, b, batch - a - b)
             final = [x + y for x, y in zip(prior, split, strict=True)]
-            if capped and any(
-                x > w for x, w in zip(final, weights, strict=True)
-            ):
-                continue
             error = sum(
-                (Fraction(x, w) - target) ** 2
+                w * (Fraction(x, w) - target) ** 2
                 for x, w in zip(final, weights, strict=True)
             )
             choices.append((error, tuple(-x for x in split), split))
@@ -76,14 +70,14 @@ class FillAllocatorTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     tuple(allocator.targets.values()),
-                    exhaustive(weights, (0, 0, 0), quantity, capped=False),
+                    exhaustive(weights, (0, 0, 0), quantity),
                 )
                 self.assertEqual(allocator.add(quantity), allocator.targets)
 
     def test_every_small_batch_against_exhaustive_search(self) -> None:
         for weights in [(2, 3, 5), (1, 1, 8), (3, 3, 3)]:
             for prior in product(*(range(w + 1) for w in weights)):
-                for size in range(1, sum(weights) - sum(prior) + 1):
+                for size in range(1, sum(weights) - sum(prior) + 4):
                     allocator = FillAllocator(
                         sum(weights),
                         dict(zip("ABC", weights, strict=True)),
@@ -91,7 +85,7 @@ class FillAllocatorTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         tuple(allocator.add(size).values()),
-                        exhaustive(weights, prior, size, capped=True),
+                        exhaustive(weights, prior, size),
                         (weights, prior, size),
                     )
 
@@ -99,12 +93,70 @@ class FillAllocatorTests(unittest.TestCase):
         allocator = FillAllocator(10, {"Z": 1, "A": 1, "B": 1})
         allocator.add(9)
         self.assertEqual(sum(allocator.add(2).values()), 2)
-        self.assertEqual(allocator.filled, {"Z": 5, "A": 3, "B": 3})
+        self.assertEqual(allocator.filled, {"Z": 4, "A": 4, "B": 3})
         allocator.add(1)
+        self.assertEqual(allocator.filled, {"Z": 4, "A": 4, "B": 4})
         allocator.add(1)
         self.assertEqual(allocator.filled, {"Z": 5, "A": 4, "B": 4})
         allocator = FillAllocator(10, {"A": 7, "B": 3})
         self.assertEqual(allocator.add(20), {"A": 14, "B": 6})
+
+    def test_batch_independence(self) -> None:
+        for batches in ((6,), (5, 1), (3, 3), (1,) * 6):
+            order = FillAllocator(11, {"A": 3, "B": 3, "C": 5})
+            for size in batches:
+                order.add(size)
+            self.assertEqual(order.filled, {"A": 2, "B": 2, "C": 2})
+        for batches in ((12,), (10, 2), (9, 2, 1), (1,) * 12):
+            order = FillAllocator(10, {"A": 1, "B": 1, "C": 1})
+            for size in batches:
+                order.add(size)
+            self.assertEqual(order.filled, {"A": 4, "B": 4, "C": 4})
+
+    def test_direct_batches_match_webster_sequence(self) -> None:
+        groups = {"Z": 3, "A": 3, "C": 5, "B": 1}
+        for prior in ({}, {"B": 4}, {"Z": 10, "C": 9}):
+            order = FillAllocator(10, groups, filled=prior)
+            counts = order.filled
+            for size in (1, 4, 1, 5, 12, 37):
+                before = counts.copy()
+                for _ in range(size):
+                    winner = min(
+                        groups,
+                        key=lambda g: Fraction(2 * counts[g] + 1, groups[g]),
+                    )
+                    counts[winner] += 1
+                self.assertEqual(
+                    order.add(size),
+                    {g: counts[g] - before[g] for g in groups},
+                )
+                self.assertEqual(order.filled, counts)
+                order = FillAllocator.from_state(order.to_state())
+
+    def test_zero_target_can_receive_overfill(self) -> None:
+        order = FillAllocator(3, {"large": 100, "small": 1})
+        self.assertEqual(order.targets, {"large": 3, "small": 0})
+        order.add(3)
+        self.assertEqual(order.add(98), {"large": 97, "small": 1})
+
+    def test_consistency_after_catching_up(self) -> None:
+        order = FillAllocator(100, {"A": 1, "B": 1}, filled={"A": 60})
+        self.assertFalse(order.is_consistent)
+        self.assertEqual(order.add(40), {"A": 0, "B": 40})
+        restored = FillAllocator.from_state(order.to_state())
+        self.assertFalse(restored.is_consistent)
+        restored.add(20)
+        self.assertEqual(restored.filled, {"A": 60, "B": 60})
+        self.assertTrue(restored.is_consistent)
+
+    def test_consistency_respects_tie_order(self) -> None:
+        groups = {"Z": 1, "A": 1}
+        order = FillAllocator(10, groups)
+        self.assertTrue(order.is_consistent)
+        order.add(1)
+        self.assertTrue(order.is_consistent)
+        other = FillAllocator(10, groups, filled={"A": 1})
+        self.assertFalse(other.is_consistent)
 
     def test_prices_and_json_restart(self) -> None:
         allocator = FillAllocator(100, {"Z": 1, "A": 1}, filled={"Z": 2})

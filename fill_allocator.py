@@ -30,41 +30,30 @@ def _apportion(
     total: int,
     weights: list[Fraction],
     lower: list[int],
-    upper: list[int] | None = None,
 ) -> list[int]:
-    """Minimize squared percentage deviations subject to prior assignments.
-
-    The ideal cumulative counts are proportional to the weights. Each
-    squared count error is divided by the corresponding weight squared.
-    A common scale on all weights leaves the optimum unchanged.
-    """
-    scale = Fraction(total, 1) / sum(weights)
-    ideal = [w * scale for w in weights]
-    squares = [w * w for w in weights]
-    # The continuous optimum shifts each free ideal by a common multiple
-    # of weight squared. Freeze groups that cannot give back past fills.
-    # Optional caps are at or above the ideals, so only rounding can hit one.
-    free = [i for i, w in enumerate(weights) if w]
-    remaining = total - sum(lower) + sum(lower[i] for i in free)
-    counts = lower.copy()
-    while free:
-        shift = (remaining - sum(ideal[i] for i in free)) / sum(
-            squares[i] for i in free
-        )
-        frozen = {i for i in free if ideal[i] + shift * squares[i] < lower[i]}
-        if not frozen:
-            for i in free:
-                counts[i] = floor(
-                    ideal[i] + shift * squares[i] + Fraction(1, 2)
-                )
+    """Compute Webster counts for a cumulative total with fixed prior fills."""
+    # The continuous optimum is max(lower[i], scale * weights[i]).
+    # Freeze groups ahead of that level in descending fill-ratio order.
+    # Each removal lowers the scale, so one sorted pass suffices.
+    remaining = total
+    weight = sum(weights, Fraction(0))
+    scale = remaining / weight
+    ratios = [n / w for n, w in zip(lower, weights, strict=True)]
+    for i in sorted(
+        range(len(weights)), key=ratios.__getitem__, reverse=True
+    ):
+        if ratios[i] <= scale:
             break
-        remaining -= sum(lower[i] for i in frozen)
-        free = [i for i in free if i not in frozen]
+        remaining -= lower[i]
+        weight -= weights[i]
+        scale = remaining / weight
 
-    # Nearest-integer rounding minimizes each shifted cost independently.
-    # Restore the exact sum with the cheapest one-share changes. Convexity
-    # makes successive changes more expensive. Ties favor earlier groups
-    # when adding, and later groups when taking back a rounded-up share.
+    # Rounding selects every marginal share costing at most 2 * scale.
+    # Correct at most half a share per group in aggregate.
+    counts = [
+        max(n, floor(w * scale + Fraction(1, 2)))
+        for n, w in zip(lower, weights, strict=True)
+    ]
     residual = total - sum(counts)
     if not residual:
         return counts
@@ -72,12 +61,11 @@ def _apportion(
     heap: list[tuple[Fraction, int]] = []
 
     def offer(i: int) -> None:
-        candidate = counts[i] + direction
-        if not weights[i] or candidate < lower[i]:
+        if direction < 0 and counts[i] == lower[i]:
             return
-        if upper is not None and candidate > upper[i]:
-            return
-        cost = (1 + 2 * direction * (counts[i] - ideal[i])) / squares[i]
+        # Add the cheapest next share or undo the most costly new one.
+        # Reverse the tie order for removals so earlier groups keep ties.
+        cost = (2 * direction * counts[i] + 1) / weights[i]
         heappush(heap, (cost, direction * i))
 
     for i in range(len(weights)):
@@ -100,7 +88,7 @@ def _check_price(price: float | None) -> None:
 
 
 class FillAllocator:
-    """Allocate batches against an order, preserving earlier assignments.
+    """Use Webster allocation to give the same counts for any batch split.
 
     Supply positive relative weights in tie-break order. Optional filled
     quantities are authoritative and have no associated price history.
@@ -163,6 +151,13 @@ class FillAllocator:
         return sum(self._filled)
 
     @property
+    def is_consistent(self) -> bool:
+        """Whether current counts match Webster from zero at this fill total."""
+        return self._filled == _apportion(
+            self.total_filled, self._weights, [0] * len(self._groups)
+        )
+
+    @property
     def fills(self) -> list[Fill]:
         """Return independent copies of all recorded batches."""
         return [
@@ -197,22 +192,10 @@ class FillAllocator:
         if type(quantity) is not int or quantity <= 0:
             raise ValueError("Fill quantity must be a positive integer")
         _check_price(price)
-        total = self.total_filled + quantity
-        counts = self._filled
-        if self.total_filled < self.quantity:
-            counts = _apportion(
-                min(total, self.quantity),
-                [Fraction(n) for n in self._targets],
-                counts,
-                self._targets,
-            )
-        if total > self.quantity:
-            base = [
-                min(n, t) for n, t in zip(counts, self._targets, strict=True)
-            ]
-            excess = [n - b for n, b in zip(counts, base, strict=True)]
-            extra = _apportion(total - sum(base), self._weights, excess)
-            counts = [b + x for b, x in zip(base, extra, strict=True)]
+        # Keep the original weights even after the order is fully filled.
+        counts = _apportion(
+            self.total_filled + quantity, self._weights, self._filled
+        )
         batch = self._by_group(
             [n - old for n, old in zip(counts, self._filled, strict=True)]
         )
