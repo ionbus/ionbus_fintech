@@ -1,5 +1,7 @@
 {% set name = "ionbus-fintech" %}
-{% set version = environ.get('GIT_DESCRIBE_TAG', '0.0.0') %}
+{# Conda also reports the most recent tag on untagged commits. #}
+{% set exact = environ.get('GIT_DESCRIBE_NUMBER', '0') | int == 0 %}
+{% set version = environ.get('GIT_DESCRIBE_TAG', '0.0.0') if exact else '0.0.0' %}
 
 package:
   name: {{ name }}
@@ -12,8 +14,6 @@ build:
   number: 0
   noarch: python
   script: python -m pip install . -vv --no-deps --no-build-isolation
-  script_env:
-    - GIT_DESCRIBE_TAG={{ version }}
 
 requirements:
   host:
@@ -31,6 +31,8 @@ requirements:
     - pyarrow >=16.0.1
 
 test:
+  source_files:
+    - tests/*.py
   imports:
     - ionbus_fintech
     - ionbus_fintech.fill_allocator
@@ -38,6 +40,7 @@ test:
     - ionbus_fintech.rolled_series
   commands:
     - python -c "import ionbus_fintech as f; assert f.__version__ == '{{ version }}'"
+    - python -m unittest discover -s tests -q
 
 about:
   home: https://github.com/ionbus/ionbus_fintech

@@ -279,10 +279,10 @@ call :cleanup_conda
 call :get_conda_output
 if errorlevel 1 exit /b 1
 if /I "%CONDA_BUILD_EXE%"=="conda" (
-    conda build conda-recipe -c ionbus -c conda-forge --croot "%CONDA_BLD_DIR%"
+    conda build conda-recipe -c ionbus -c conda-forge --croot "%CONDA_BLD_DIR%" --no-anaconda-upload
     if errorlevel 1 exit /b 1
 ) else (
-    "%CONDA_BUILD_EXE%" conda-recipe -c ionbus -c conda-forge --croot "%CONDA_BLD_DIR%"
+    "%CONDA_BUILD_EXE%" conda-recipe -c ionbus -c conda-forge --croot "%CONDA_BLD_DIR%" --no-anaconda-upload
     if errorlevel 1 exit /b 1
 )
 if not exist "%CONDA_OUTPUT_PATH%" (

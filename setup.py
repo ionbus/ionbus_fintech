@@ -15,6 +15,9 @@ VERSION_FILE = Path("_version.py")
 def package_version() -> str:
     """Use the release tag, or the version bundled in a source archive."""
     tag = os.environ.get("GIT_DESCRIBE_TAG", "").strip()
+    if os.environ.get("PKG_NAME") == "ionbus-fintech":
+        # Conda's Git variables may describe an earlier commit.
+        tag = os.environ["PKG_VERSION"]
     if not tag and Path(".git").exists():
         result = subprocess.run(
             ["git", "describe", "--tags", "--exact-match"],
@@ -53,6 +56,7 @@ setup(
         "ionbus_fintech": [
             "py.typed",
             "README.md",
+            "RELEASING.md",
             "docs/allocations.md",
             "docs/futures-rolls.md",
             "roll_instructions.csv",

@@ -273,8 +273,8 @@ ensure_release_context() {
 build_pip_artifacts() {
   local tag
 
-  cleanup_pip_artifacts
   ensure_release_context
+  cleanup_pip_artifacts
   tag="$RELEASE_TAG"
 
   if "$RUN_ENV" "$ENV_NAME" python -c "import build" >/dev/null 2>&1; then
@@ -299,17 +299,17 @@ build_pip_artifacts() {
 build_conda_artifacts() {
   local tag conda_build_exe conda_output_path
 
-  cleanup_conda_artifacts
   ensure_release_context
+  cleanup_conda_artifacts
   tag="$RELEASE_TAG"
   export GIT_DESCRIBE_TAG="$tag"
 
   conda_build_exe="$(get_conda_build_exe)"
   conda_output_path="$(get_conda_output_path)"
   if [[ "$conda_build_exe" == "conda" ]]; then
-    conda build conda-recipe -c ionbus -c conda-forge --croot "$CONDA_BLD_DIR"
+    conda build conda-recipe -c ionbus -c conda-forge --croot "$CONDA_BLD_DIR" --no-anaconda-upload
   else
-    "$conda_build_exe" conda-recipe -c ionbus -c conda-forge --croot "$CONDA_BLD_DIR"
+    "$conda_build_exe" conda-recipe -c ionbus -c conda-forge --croot "$CONDA_BLD_DIR" --no-anaconda-upload
   fi
   if [[ ! -f "$conda_output_path" ]]; then
     echo "ERROR: expected conda artifact was not created: $conda_output_path"
