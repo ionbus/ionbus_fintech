@@ -1,0 +1,128 @@
+{
+  ".vscode/settings.json": {
+    "mtime": 1797359447.0552976,
+    "seen": 1797536909.4410949,
+    "ast_hash": "f0259d4a0b68525832cc29d43b3987cf",
+    "semantic_hash": "f0259d4a0b68525832cc29d43b3987cf"
+  },
+  "__init__.py": {
+    "mtime": 1797526418.980653,
+    "seen": 1797536909.441097,
+    "ast_hash": "e677180c1f09f0c087ae500d7d2ea4ff",
+    "semantic_hash": "e677180c1f09f0c087ae500d7d2ea4ff"
+  },
+  "es1_close.py": {
+    "mtime": 1797524955.1137156,
+    "seen": 1797536909.441098,
+    "ast_hash": "dc125f47e433421983bcdaa117dcffc4",
+    "semantic_hash": "dc125f47e433421983bcdaa117dcffc4"
+  },
+  "fill_allocator.py": {
+    "mtime": 1797526708.3952155,
+    "seen": 1797536909.441098,
+    "ast_hash": "e31df9469ea587cc11d130a73fe39bcc",
+    "semantic_hash": "e31df9469ea587cc11d130a73fe39bcc"
+  },
+  "futures_roll.py": {
+    "mtime": 1797521999.7753873,
+    "seen": 1797536909.441099,
+    "ast_hash": "d407782e25f28c585f6e2e732502bce0",
+    "semantic_hash": "d407782e25f28c585f6e2e732502bce0"
+  },
+  "pyproject.toml": {
+    "mtime": 1797521983.3813841,
+    "seen": 1797536909.441099,
+    "ast_hash": "b61093608de740a5ddced0435be61933",
+    "semantic_hash": "b61093608de740a5ddced0435be61933"
+  },
+  "release.sh": {
+    "mtime": 1797522190.548517,
+    "seen": 1797536909.441099,
+    "ast_hash": "287cb3e029a6bfa4ccf6ed86ce18dd71",
+    "semantic_hash": "287cb3e029a6bfa4ccf6ed86ce18dd71"
+  },
+  "rolled_series.py": {
+    "mtime": 1797522062.886176,
+    "seen": 1797536909.4411001,
+    "ast_hash": "dcb3abf89f1c4d809810a08a44363fa1",
+    "semantic_hash": "dcb3abf89f1c4d809810a08a44363fa1"
+  },
+  "setup.py": {
+    "mtime": 1797522298.2126648,
+    "seen": 1797536909.4411001,
+    "ast_hash": "6099a8f8740c05524319dad4cdec0b02",
+    "semantic_hash": "6099a8f8740c05524319dad4cdec0b02"
+  },
+  "tests/__init__.py": {
+    "mtime": 1797521983.393776,
+    "seen": 1797536909.4411001,
+    "ast_hash": "6012b6cb73999eb5d7c1bca4a35f9860",
+    "semantic_hash": "6012b6cb73999eb5d7c1bca4a35f9860"
+  },
+  "tests/test_fill_allocator.py": {
+    "mtime": 1797526473.685653,
+    "seen": 1797536909.4411001,
+    "ast_hash": "5de0f78896d778af22fcedd7ca0a371f",
+    "semantic_hash": "5de0f78896d778af22fcedd7ca0a371f"
+  },
+  "tests/test_futures_roll.py": {
+    "mtime": 1797521999.7760053,
+    "seen": 1797536909.441101,
+    "ast_hash": "0258daf7c7e742bfb8a8a7c65b2b19c4",
+    "semantic_hash": "0258daf7c7e742bfb8a8a7c65b2b19c4"
+  },
+  "README.md": {
+    "mtime": 1797525588.1049027,
+    "seen": 1797536909.441101,
+    "ast_hash": "98dfa249be954a792d69976d3b9104ae",
+    "semantic_hash": "98dfa249be954a792d69976d3b9104ae"
+  },
+  "README_PIP.md": {
+    "mtime": 1797525588.126486,
+    "seen": 1797536909.441101,
+    "ast_hash": "7ef926950b7b115a1c1f0013549b28a0",
+    "semantic_hash": "7ef926950b7b115a1c1f0013549b28a0"
+  },
+  "RELEASING.md": {
+    "mtime": 1797522126.1748137,
+    "seen": 1797536909.441102,
+    "ast_hash": "0da107fedc55441f265bd0e52f7b754c",
+    "semantic_hash": "0da107fedc55441f265bd0e52f7b754c"
+  },
+  "conda-recipe/meta.yaml": {
+    "mtime": 1797522298.1957843,
+    "seen": 1797536909.441102,
+    "ast_hash": "21889ef7ffac98d9bfc0434b5bf4f227",
+    "semantic_hash": "21889ef7ffac98d9bfc0434b5bf4f227"
+  },
+  "docs/allocations.md": {
+    "mtime": 1797526708.4147139,
+    "seen": 1797536909.441102,
+    "ast_hash": "4432e41d4194dca6763b3985d5d2cdcc",
+    "semantic_hash": "4432e41d4194dca6763b3985d5d2cdcc"
+  },
+  "docs/futures-rolls.md": {
+    "mtime": 1797521999.7764611,
+    "seen": 1797536909.441102,
+    "ast_hash": "42161b87a4081fcc82ac784efe02df2a",
+    "semantic_hash": "42161b87a4081fcc82ac784efe02df2a"
+  },
+  "docs/proposed_next_steps.md": {
+    "mtime": 1797526708.4318337,
+    "seen": 1797536909.4411032,
+    "ast_hash": "5071a354ce025059f26a9289cd479155",
+    "semantic_hash": "5071a354ce025059f26a9289cd479155"
+  },
+  "new_alloc_idea.md": {
+    "mtime": 1797384365.046122,
+    "seen": 1797536909.4411032,
+    "ast_hash": "52f1305a1c8499bcbda3aa9437168fcc",
+    "semantic_hash": "52f1305a1c8499bcbda3aa9437168fcc"
+  },
+  "requirements.txt": {
+    "mtime": 1797521983.3836594,
+    "seen": 1797536909.441104,
+    "ast_hash": "1f7e53a47cc806c047c684f2c2506e33",
+    "semantic_hash": "1f7e53a47cc806c047c684f2c2506e33"
+  }
+}
