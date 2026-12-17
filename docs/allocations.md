@@ -30,7 +30,7 @@ must be Python or NumPy integers. Invalid weights, including booleans
 and numeric strings, raise `ValueError` with the group name and value.
 
 ```python
-from fill_allocator import FillAllocator
+from ionbus_fintech import FillAllocator
 
 weights = {"Alpha": 40, "Beta": 30, "Gamma": 20, "Delta": 10}
 order = FillAllocator(quantity=10_000, weights=weights)

@@ -11,14 +11,25 @@ import numpy as np
 import pandas as pd
 from ionbus_parquet_cache import NonDatedParquetDataset
 
-from rolled_series import (
-    Adjustment,
-    Anchor,
-    _normalize_roll_columns,
-    get_roll_info,
-    get_rolled_series,
-    get_rolls,
-)
+if __package__:
+    from .rolled_series import (
+        Adjustment,
+        Anchor,
+        _normalize_roll_columns,
+        get_roll_info,
+        get_rolled_series,
+        get_rolls,
+    )
+else:
+    # Support the standalone notebook in a source checkout.
+    from rolled_series import (
+        Adjustment,
+        Anchor,
+        _normalize_roll_columns,
+        get_roll_info,
+        get_rolled_series,
+        get_rolls,
+    )
 
 __all__ = [
     "Adjustment",

@@ -19,7 +19,7 @@ A compatible pandas DataFrame from any source works. You can skip rule
 definition, calculation and cache registration entirely.
 
 ```python
-from futures_roll import get_rolled_series
+from ionbus_fintech import get_rolled_series
 
 prices = get_rolled_series(dataset, roll_info)
 ```
@@ -99,7 +99,7 @@ For example, calculate the `Bob2` schedule from daily bars and reuse it
 with a minute-bar dataset.
 
 ```python
-from futures_roll import RollRule, calculate_rolling_frame
+from ionbus_fintech import RollRule, calculate_rolling_frame
 
 rule = RollRule(
     root="ES.Index",
@@ -126,7 +126,7 @@ the matching schedule as `existing` to `calculate_rolling_frame`.
 
 ```python
 from ionbus_parquet_cache import CacheRegistry
-from futures_roll import update_rolling_frame
+from ionbus_fintech import update_rolling_frame
 
 registry = CacheRegistry.instance(futures=cache_dir)
 output = registry.get_dataset("futures.reference.rolls")
@@ -281,7 +281,7 @@ supply a DataFrame directly to `get_rolled_series`.
 
 ```python
 from ionbus_parquet_cache import CacheRegistry
-from futures_roll import get_roll_info, get_rolled_series
+from ionbus_fintech import get_roll_info, get_rolled_series
 
 registry = CacheRegistry.instance(futures=cache_dir)
 daily = registry.get_dataset("futures.daily.choweric").pyarrow_dataset()
@@ -294,7 +294,7 @@ After registering the cache, load all holdings once and select a schedule
 by its root, rank and name. The same frame can serve multiple requests.
 
 ```python
-from futures_roll import get_roll_info, get_rolls
+from ionbus_fintech import get_roll_info, get_rolls
 
 rolls = get_rolls()
 available = rolls[["root", "series_number", "name"]].drop_duplicates()
@@ -360,7 +360,7 @@ when adjustment is `"none"`. Both prices come from one series call.
 ```python
 from datetime import date
 
-from futures_roll import Adjustment, Anchor, get_roll_info, get_rolled_series
+from ionbus_fintech import Adjustment, Anchor, get_roll_info, get_rolled_series
 
 roll_info = get_roll_info(
     "ES.Index", 1, "Charles 1", anchor=date(2010, 1, 4)

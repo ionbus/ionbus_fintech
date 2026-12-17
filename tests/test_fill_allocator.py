@@ -12,7 +12,8 @@ from typing import Any
 
 import numpy as np
 
-from fill_allocator import FillAllocator, _apportion
+from ionbus_fintech import FillAllocator
+from ionbus_fintech.fill_allocator import _apportion
 
 
 def exhaustive(

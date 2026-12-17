@@ -2,3 +2,11 @@
 __pycache__/
 .ruff_cache/
 __marimo__
+
+/feedback/
+/_version.py
+/build/
+/dist/
+*.egg-info/
+.pytest_cache/
+/conda-bld/

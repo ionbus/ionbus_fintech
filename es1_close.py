@@ -13,13 +13,10 @@ with app.setup:
     import pandas as pd
     from ionbus_parquet_cache import CacheRegistry
 
-    from futures_roll import (
-        Adjustment,
-        Anchor,
-        get_roll_info,
-        get_rolled_series,
-        get_rolls,
-    )
+    if __package__:
+        from . import futures_roll as rolls_api
+    else:
+        import futures_roll as rolls_api
 
 
 @app.cell
@@ -34,14 +31,14 @@ def _():
 @app.cell(hide_code=True)
 def _():
     adjustment = mo.ui.radio(
-        [Adjustment.ADDITIVE.value, Adjustment.MULTIPLICATIVE.value],
-        value=Adjustment.MULTIPLICATIVE.value,
+        [rolls_api.Adjustment.ADDITIVE.value, rolls_api.Adjustment.MULTIPLICATIVE.value],
+        value=rolls_api.Adjustment.MULTIPLICATIVE.value,
         inline=True,
         label="Adjustment",
     )
     anchor = mo.ui.radio(
-        [Anchor.START.value, Anchor.END.value, "date"],
-        value=Anchor.END.value,
+        [rolls_api.Anchor.START.value, rolls_api.Anchor.END.value, "date"],
+        value=rolls_api.Anchor.END.value,
         inline=True,
         label="Anchor",
     )
@@ -63,13 +60,13 @@ def _(cache_dir):
         raise ValueError("Daily futures dataset is unavailable")
     _daily.refresh()
     daily = _daily.pyarrow_dataset()
-    rolls = get_rolls()
+    rolls = rolls_api.get_rolls()
     return daily, rolls
 
 
 @app.cell
 def _(anchor, anchor_date, rolls, root, schedule_name, series_number):
-    roll_info = get_roll_info(
+    roll_info = rolls_api.get_roll_info(
         root,
         series_number,
         schedule_name,
@@ -77,7 +74,7 @@ def _(anchor, anchor_date, rolls, root, schedule_name, series_number):
         anchor=(
             anchor_date.value
             if anchor.value == "date"
-            else Anchor(anchor.value)
+            else rolls_api.Anchor(anchor.value)
         ),
     )
     return (roll_info,)
@@ -86,8 +83,8 @@ def _(anchor, anchor_date, rolls, root, schedule_name, series_number):
 @app.cell
 def _(adjustment, daily, roll_info):
     before = dt.datetime.now()
-    prices = get_rolled_series(
-        daily, roll_info, adjustment=Adjustment(adjustment.value)
+    prices = rolls_api.get_rolled_series(
+        daily, roll_info, adjustment=rolls_api.Adjustment(adjustment.value)
     )
     duration = (dt.datetime.now() - before).total_seconds()
     print(f"{duration:.3f} seconds")

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools==71.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ionbus-fintech"
+authors = [{name = "Charles Lewis", email = "dev@ionbus.info"}]
+description = "Continuous futures series and whole-share fill allocations"
+readme = "README_PIP.md"
+requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+]
+dynamic = ["dependencies", "version"]
+
+[project.urls]
+Homepage = "https://github.com/ionbus/ionbus_fintech"
+Repository = "https://github.com/ionbus/ionbus_fintech"
+PyPI = "https://pypi.org/project/ionbus-fintech/"
+
+[project.optional-dependencies]
+notebook = ["marimo", "plotly"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.black]
+line-length = 78
+
+[tool.pyright]
+extraPaths = [".."]
+
+[tool.ty.environment]
+extra-paths = [".."]

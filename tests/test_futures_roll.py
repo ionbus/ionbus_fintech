@@ -12,7 +12,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 from ionbus_parquet_cache import NonDatedParquetDataset
 
-from futures_roll import (
+from ionbus_fintech import (
     Adjustment,
     Anchor,
     RollBreakWarning,

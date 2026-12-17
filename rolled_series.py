@@ -11,6 +11,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.dataset as ds
 from ionbus_parquet_cache import CacheRegistry
+from ionbus_utils.pandas_utils import frame_regex_column_reorder
 
 
 def _normalize_roll_columns(frame: pd.DataFrame) -> pd.DataFrame:
@@ -103,16 +104,17 @@ def get_roll_info(
         schedule[output] = _accumulate(
             values, pivot, multiplicative=field == "factor"
         )
-    first = [
+    return frame_regex_column_reorder(
+        schedule,
         "cur_id",
         "next_id",
         "start",
         "end",
         "cum_additive_factor",
         "cum_mult_factor",
-    ]
-    return schedule.reindex(
-        columns=first + [c for c in schedule if c not in first]
+        ignore_case=False,
+        full_match=True,
+        unmatched_at_end=True,
     )
 
 

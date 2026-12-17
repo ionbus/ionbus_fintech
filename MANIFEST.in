@@ -1,0 +1,2 @@
+include requirements.txt README_PIP.md README.md
+include tests/*.py
