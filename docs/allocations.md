@@ -63,6 +63,27 @@ average. A group with no shares gets `None`. If any batch lacks a price,
 both `average_prices` and `px_qty_sum` return **`None` for every group**,
 even after later priced fills or a full-state restart.
 
+### Allocating across funds and strategies
+
+A group key can be a nonempty string or a nonempty tuple of nonempty
+strings. Each tuple is one group with its own weight and tie priority.
+The allocator assigns no meaning to tuple elements, so one order can
+mix strings and tuples of different lengths. It treats `"Fund A"` and
+`("Fund A",)` as distinct groups.
+
+```python
+from ionbus_fintech import FillAllocator
+
+fund_weights = {("Fund A", "Trend"): 3, ("Fund B", "Trend"): 1}
+allocation = FillAllocator(100, fund_weights).add(20, price=102)
+assert allocation == {("Fund A", "Trend"): 15, ("Fund B", "Trend"): 5}
+```
+
+The receiving application defines what each tuple element means.
+In this example the first element identifies the fund and the second
+identifies the strategy. See the
+[proposed position book](proposed_next_steps.md#position-book).
+
 ## Why we use Webster’s method
 
 **Batching should never change who gets the shares.** For the same
@@ -217,6 +238,16 @@ import json
 saved = json.dumps(order.to_state())
 restored = FillAllocator.from_state(json.loads(saved))
 ```
+
+JSON requires string keys. When any group is a tuple, the snapshot uses
+short string IDs and stores the original keys in `group_keys`. Each tuple
+becomes a JSON array, so names can contain any separator. String-only
+orders keep their original snapshot format.
+
+Named tuples come back as ordinary tuples. Dictionary lookups still work,
+but named fields are unavailable. Type checkers see the return type of
+`from_state()` as `FillAllocator[GroupKey]`, even if the original keys
+had a more specific type such as `tuple[str, str]`.
 
 ### Checking a resumed allocation
 

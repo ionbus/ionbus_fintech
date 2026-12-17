@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from ionbus_fintech import FillAllocator
+from ionbus_fintech import FillAllocator, GroupKey
 from ionbus_fintech.fill_allocator import _apportion
 
 
@@ -106,6 +106,45 @@ class FillAllocatorTests(unittest.TestCase):
         self.assertEqual(allocator.filled, {"Z": 5, "A": 4, "B": 4})
         allocator = FillAllocator(10, {"A": 7, "B": 3})
         self.assertEqual(allocator.add(20), {"A": 14, "B": 6})
+
+    def test_tuple_groups_and_restart(self) -> None:
+        a, b = ("Fund A", "Trend"), ("Fund A", "Value")
+        weights = {a: 1, b: 1}
+        order = FillAllocator(5, weights)
+        self.assertEqual(order.targets, {a: 3, b: 2})
+        self.assertEqual(order.add(3, price=10), {a: 2, b: 1})
+        resumed = FillAllocator(
+            5, weights, filled=order.filled, px_qty_sum=order.px_qty_sum
+        )
+        self.assertEqual(resumed.add(1, price=12), {a: 0, b: 1})
+        saved = json.loads(json.dumps(resumed.to_state(), sort_keys=True))
+        restored = FillAllocator.from_state(saved)
+        self.assertEqual(restored.fills, resumed.fills)
+        self.assertEqual(restored.average_prices, {a: 10, b: 11})
+        self.assertEqual(restored.add(1), {a: 1, b: 0})
+        self.assertEqual(restored.filled, order.targets)
+
+    def test_distinct_group_keys(self) -> None:
+        weights: dict[GroupKey, int] = {
+            ("0",): 1,
+            "0": 1,
+            ("A___B", "C"): 1,
+            ("A", "B___C"): 1,
+        }
+        order = FillAllocator(3, weights)
+        saved = json.loads(json.dumps(order.to_state(), sort_keys=True))
+        restored = FillAllocator.from_state(saved)
+        self.assertEqual(list(restored.targets), list(weights))
+        self.assertEqual(restored.add(1)[("0",)], 1)
+        plain = FillAllocator(1, {"A": 1}).to_state()
+        self.assertNotIn("group_keys", plain)
+        self.assertEqual(plain["groups"], [["A", "1"]])
+
+    def test_invalid_group_keys(self) -> None:
+        invalid: list[Any] = [" ", (), ("A", ""), ("A", 1), 1]
+        for key in invalid:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                FillAllocator(10, {key: 1})
 
     def test_batch_independence(self) -> None:
         for batches in ((6,), (5, 1), (3, 3), (1,) * 6):

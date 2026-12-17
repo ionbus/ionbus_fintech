@@ -69,6 +69,55 @@ a short position, and restarts. Yesterday’s closing mark provides the
 baseline for intraday P&L. Carry the original cost basis as well when
 reporting realized and unrealized P&L since entry.
 
+#### Position book
+
+Initialize a `PositionBook` with beginning-of-day (BOD) positions by
+group and instrument, plus yesterday’s close for each instrument held
+overnight. The book names the dimensions in tuple order. Each instrument
+definition supplies the multiplier used to convert price changes into
+P&L and the currency in which that P&L is expressed.
+
+```python
+book = PositionBook(
+    dimensions=("fund", "strategy"),
+    instruments={"XYZ": Instrument(multiplier=1, currency="USD")},
+    bod_positions={
+        ("Fund A", "Trend"): {"XYZ": 100},
+        ("Fund B", "Trend"): {"XYZ": -40},
+    },
+    previous_close={"XYZ": 100},
+)
+weights = {("Fund A", "Trend"): 3, ("Fund B", "Trend"): 1}
+order = FillAllocator(100, weights)
+allocation = order.add(20, price=102)
+book.apply_allocations("XYZ", allocation, side=Side.BUY, price=102)
+book.mark("XYZ", 103)
+```
+
+The book accepts unsigned quantities directly from `FillAllocator.add()`
+or any other allocation source. The `Side` string enum determines the sign
+of each quantity passed to `PositionTracker.add()`. `Side.BUY` preserves
+the quantity and `Side.SELL` negates it. Skip zero allocations.
+
+At the previous close, daily P&L starts at zero. At 103, Fund A holds
+115 shares and has earned $315. Fund B is short 35 shares and has lost
+$115. Trend holds 80 shares net and has earned $200 before fees.
+Of that $200, the overnight position earned $180 and the new shares
+earned $20. Keep the opening quantities and closes unchanged throughout
+the day so these components remain visible.
+
+Store each position once per group and instrument. Derive totals by fund,
+strategy, or any combination of dimensions. A new group starts flat.
+Require a previous close for every nonzero BOD position, even when the
+overall portfolio nets to zero.
+
+When loading BOD positions or applying a batch, normalize each string
+key to a one-element tuple. Require one element per declared dimension
+and reject duplicate keys after normalization before updating any position.
+In a fund-only book, `"Fund A"` and `("Fund A",)` refer to the same fund
+across batches. Supplying both in one batch is an error. In the example
+above, every key must include both a fund and a strategy.
+
 ### 2. Net orders across strategies
 
 Suppose three strategies submit orders for the same instrument. If the

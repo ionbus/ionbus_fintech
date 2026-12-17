@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from importlib import import_module
 
-from .fill_allocator import AllocatorState, Fill, FillAllocator
+from .fill_allocator import AllocatorState, Fill, FillAllocator, GroupKey
 from .futures_roll import (
     Adjustment,
     Anchor,
@@ -29,6 +29,7 @@ __all__ = [
     "Anchor",
     "Fill",
     "FillAllocator",
+    "GroupKey",
     "RollBreakWarning",
     "RollRule",
     "calculate_rolling_frame",
