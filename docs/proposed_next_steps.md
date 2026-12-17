@@ -1,7 +1,8 @@
 # Proposed next steps for IonBus Fintech
 
-IonBus Fintech currently handles [futures rolls](futures-rolls.md) and
-[fill allocations](allocations.md). The next utilities could help users
+IonBus Fintech currently handles [futures rolls](futures-rolls.md),
+[fill allocations](allocations.md), and [instrument math](instruments.md).
+The next utilities could help users
 turn portfolio targets into orders, combine trades across strategies, and
 update positions, risk, and P&L as fills arrive.
 
@@ -10,10 +11,9 @@ possible interfaces.
 
 ## Recommended build order
 
-1. **Instrument math.** Define how to round prices to ticks and quantities
-   to lots, then convert price changes into cash using contract multipliers
-   and currency rates. Test these conventions once and reuse them across
-   execution, accounting, and risk calculations.
+1. **Instrument math.** Extend scalar calculations to Polars expressions
+   and DuckDB SQL. Check both against the same rounding and precision
+   tests. Add currency conversion separately.
 2. **Position and P&L tracking.** Let each account, fund, or strategy
    update its position and P&L immediately after an allocation. Start with
    one instrument and verify that restarting from yesterday’s position
@@ -27,11 +27,38 @@ accept fills from any source. Risk calculations should accept a portfolio
 DataFrame without requiring a tracker. This follows the same principle as
 `get_rolled_series`, which accepts a compatible schedule from any generator.
 
+## Historical instrument definitions
+
+Tick sizes, lot sizes, contract multipliers, and trading calendars can
+change over time. When replaying a trade or reconstructing daily P&L,
+use the definition in effect on the trading date. Applying today’s
+multiplier to an older trade could change its reported P&L.
+
+A future `InstrumentRegistry` could load a DataFrame supplied by the
+caller, including one read from SQL. Store one row per instrument and
+effective period. When a specification changes, add a new row and retain
+the previous definition.
+
+| instrument_id | effective_from | effective_to | tick_size |
+| --- | --- | --- | ---: |
+| XYZ | 2020-01-01 | 2024-06-30 | 0.05 |
+| XYZ | 2024-07-01 | | 0.01 |
+
+In this example, both dates are inclusive and a blank `effective_to`
+leaves the period open. An `as_of` lookup should match exactly one row
+or raise a clear error if the history has a gap or overlap at that date.
+
+```python
+instruments = InstrumentRegistry.from_dataframe(df)
+xyz = instruments.get_instrument("XYZ", as_of="2024-06-28")
+# The tick size for this trade was 0.05.
+```
+
 ## Candidate utilities
 
 | Proposed module | Purpose | Priority |
 | --- | --- | --- |
-| `instrument_math.py` | Apply tick sizes, lot sizes, contract multipliers, and currency conversions. | High |
+| `instrument.py` | Extend fixed tick and lot calculations to vectorized inputs. | High |
 | `position_tracker.py` | Track positions, average entry prices, turnover, and realized and unrealized P&L. | High |
 | `order_netting.py` | Match opposing strategy orders and retain attribution for external fills. | High |
 | `order_rounding.py` | Convert fractional targets into executable positions while controlling tracking error. | High |
@@ -80,7 +107,7 @@ P&L and the currency in which that P&L is expressed.
 ```python
 book = PositionBook(
     dimensions=("fund", "strategy"),
-    instruments={"XYZ": Instrument(multiplier=1, currency="USD")},
+    instruments={"XYZ": Instrument(tick_size="0.01")},
     bod_positions={
         ("Fund A", "Trend"): {"XYZ": 100},
         ("Fund B", "Trend"): {"XYZ": -40},

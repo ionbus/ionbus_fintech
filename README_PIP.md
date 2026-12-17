@@ -37,3 +37,9 @@ Use a named schedule or supply your own holding periods. Apply additive
 or multiplicative adjustments to daily or intraday PyArrow datasets.
 See the [futures guide](https://github.com/ionbus/ionbus_fintech/blob/main/docs/futures-rolls.md)
 for examples.
+
+## Instrument math
+
+Use `Instrument` to validate and round prices and quantities, calculate
+tick values, and mark linear positions in their instrument currency.
+See the [instrument guide](https://github.com/ionbus/ionbus_fintech/blob/main/docs/instruments.md).

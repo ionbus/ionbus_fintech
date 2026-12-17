@@ -59,6 +59,7 @@ setup(
             "RELEASING.md",
             "docs/allocations.md",
             "docs/futures-rolls.md",
+            "docs/instruments.md",
             "roll_instructions.csv",
         ],
     },

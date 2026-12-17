@@ -1,4 +1,4 @@
-"""Continuous futures series and whole-share fill allocation."""
+"""Futures series, fill allocation, and instrument math."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from .futures_roll import (
     holding_periods_from_events,
     update_rolling_frame,
 )
+from .instrument import Instrument, Rounding
 
 try:
     __version__ = import_module("._version", __name__).__version__
@@ -30,8 +31,10 @@ __all__ = [
     "Fill",
     "FillAllocator",
     "GroupKey",
+    "Instrument",
     "RollBreakWarning",
     "RollRule",
+    "Rounding",
     "calculate_rolling_frame",
     "get_roll_info",
     "get_rolled_series",
