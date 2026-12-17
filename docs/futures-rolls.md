@@ -143,6 +143,12 @@ window for every pending roll. The latest supplied date for the root marks
 the last complete session. Pass a pandas `CustomBusinessDay` as `calendar`
 to account for holidays. The default counts Monday through Friday.
 
+Use `price_field=` to select the daily input column for each calculation.
+The schedule stores the two observed prices and their adjustments. It
+omits the source column name, which can differ across datasets. When
+extending a schedule, use the same price convention even if the column
+name changes.
+
 The updater loads the latest snapshot, preserves completed rolls and
 resumes at the first pending pair. It publishes a complete replacement
 snapshot only when it adds rolls. Use one writer per dataset. For corrected
@@ -181,12 +187,24 @@ Future targets wait until their session is covered.
 
 ### Record each roll
 
-For auditing, each completed holding also records its anchor ID, both priced
-contract IDs, timing rule and parameter, target and actual roll dates,
-both prices, additive delta and multiplicative factor.
-For expiry-based rolls, `expiry` and `date_basis` describe the first
-contract that sets the target. The `front_id` and `back_id` columns
-identify the two contracts priced for the selected series.
+Each completed holding records three contract IDs.
+
+| Column | Meaning | CL 10 example |
+| --- | --- | --- |
+| `contract_id` | Contract held until the roll | CLX2022 |
+| `back_id` | Contract held after the roll | CLZ2022 |
+| `trigger_id` | Nearest eligible contract that sets the target date | CLG2022 |
+
+At rank 1, `trigger_id` matches `contract_id`. At higher ranks, the
+trigger sets the timing while the two priced contracts sit farther
+along the chain. For expiry rules, `expiry` and `date_basis` describe
+the trigger. Each completed row also records the rule, its parameter,
+the target date, the actual roll date and both prices.
+
+Older snapshots are converted in memory on read. `anchor_id` becomes
+`trigger_id`, and the reader drops the redundant `front_id` and the
+old `price_field` column. The next update that adds rolls writes the
+new layout.
 
 Compute both factors from the unadjusted
 front price F and back price B on the actual roll date. If F is exactly

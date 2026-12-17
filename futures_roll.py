@@ -14,6 +14,7 @@ from ionbus_parquet_cache import NonDatedParquetDataset
 from rolled_series import (
     Adjustment,
     Anchor,
+    _normalize_roll_columns,
     get_roll_info,
     get_rolled_series,
     get_rolls,
@@ -115,13 +116,12 @@ _FIELDS = [
     "root",
     "series_number",
     "name",
-    "anchor_id",
-    "front_id",
+    "contract_id",
+    "trigger_id",
     "back_id",
     "rule",
     "parameter",
     "lookback",
-    "price_field",
     "expiry",
     "date_basis",
     "target_date",
@@ -140,6 +140,7 @@ def holding_periods_from_events(
     first_start: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Convert one chronological event chain into explicit holdings."""
+    events = _normalize_roll_columns(events)
     if events.empty:
         dates = pd.Series(index=events.index, dtype="datetime64[ns]")
         return events.assign(
@@ -150,7 +151,7 @@ def holding_periods_from_events(
         dates.isna().any()
         or not dates.is_monotonic_increasing
         or not dates.is_unique
-        or events.front_id.iloc[1:].tolist()
+        or events.contract_id.iloc[1:].tolist()
         != events.back_id.iloc[:-1].tolist()
         or len(events[["root", "series_number", "name"]].drop_duplicates())
         != 1
@@ -175,13 +176,11 @@ def holding_periods_from_events(
         "rule",
         "parameter",
         "lookback",
-        "price_field",
     ]
-    current = events.iloc[[-1]][events.columns.intersection(identity)]
-    periods = pd.concat([events, current], ignore_index=True)
-    periods.insert(
-        3, "contract_id", [*events.front_id, events.back_id.iloc[-1]]
+    current = events.iloc[[-1]][events.columns.intersection(identity)].assign(
+        contract_id=events.back_id.iloc[-1]
     )
+    periods = pd.concat([events, current], ignore_index=True)
     periods.insert(
         4, "start_inclusive", [first_start, *(dates + pd.Timedelta(days=1))]
     )
@@ -200,6 +199,8 @@ def calculate_rolling_frame(
 ) -> pd.DataFrame:
     """Build one named holding schedule, retaining the open final contract."""
     first_start = None
+    if existing is not None:
+        existing = _normalize_roll_columns(existing)
     events = existing if existing is not None and not existing.empty else None
     if (
         existing is not None
@@ -285,13 +286,13 @@ def _calculate_events(
             previous.insert(1, "series_number", 1)
         if not previous.series_number.eq(series_number).fillna(False).all():
             raise ValueError("Saved schedule has a different series number")
-        if "name" not in previous or "anchor_id" not in previous:
+        if "name" not in previous or "trigger_id" not in previous:
             previous = previous.copy()
             if "name" not in previous:
                 previous.insert(2, "name", rule.name)
-            if "anchor_id" not in previous:
+            if "trigger_id" not in previous:
                 previous.insert(
-                    3, "anchor_id", chain.contract_id.iloc[:n].tolist()
+                    4, "trigger_id", chain.contract_id.iloc[:n].tolist()
                 )
         expected = {
             "name": rule.name,
@@ -299,18 +300,18 @@ def _calculate_events(
             "rule": method,
             "parameter": parameter,
             "lookback": rule.lookback,
-            "price_field": price_field,
         }
         if any(
             not previous[k].eq(v).fillna(False).to_numpy().all()
             for k, v in expected.items()
         ):
             raise ValueError(
-                "Saved schedule has a different root, name, rule or price field"
+                "Saved schedule has a different root, name or rule"
             )
         if (
-            previous.anchor_id.tolist() != chain.contract_id.iloc[:n].tolist()
-            or previous.front_id.tolist() != ids[:n]
+            previous.trigger_id.tolist()
+            != chain.contract_id.iloc[:n].tolist()
+            or previous.contract_id.tolist() != ids[:n]
             or previous.back_id.tolist() != ids[1 : n + 1]
         ):
             raise ValueError(
@@ -375,13 +376,12 @@ def _calculate_events(
                 "root": root,
                 "series_number": series_number,
                 "name": rule.name,
-                "anchor_id": contract.contract_id,
-                "front_id": front,
+                "trigger_id": contract.contract_id,
+                "contract_id": front,
                 "back_id": back,
                 "rule": method,
                 "parameter": parameter,
                 "lookback": rule.lookback,
-                "price_field": price_field,
                 "expiry": expiry,
                 "date_basis": contract.get("date_basis"),
                 "target_date": target,
@@ -416,6 +416,7 @@ def update_rolling_frame(
     )
     previous = None
     if saved is not None:
+        saved = _normalize_roll_columns(saved)
         if "start_inclusive" not in saved:
             raise ValueError(
                 "Convert the event snapshot to holding periods first"

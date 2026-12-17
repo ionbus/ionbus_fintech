@@ -13,13 +13,34 @@ import pyarrow.dataset as ds
 from ionbus_parquet_cache import CacheRegistry
 
 
+def _normalize_roll_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Read legacy events and holdings without rewriting the snapshot."""
+    for old, new in (
+        ("front_id", "contract_id"),
+        ("anchor_id", "trigger_id"),
+    ):
+        if old not in frame:
+            continue
+        if new not in frame:
+            frame = frame.rename(columns={old: new})
+            continue
+        # The open holding has a contract_id but no outgoing front_id.
+        conflict = frame[old].notna() & ~frame[old].eq(frame[new]).fillna(
+            False
+        )
+        if conflict.to_numpy().any():
+            raise ValueError(f"Conflicting {old} and {new} values")
+        frame = frame.drop(columns=old)
+    return frame.drop(columns="price_field", errors="ignore")
+
+
 def get_rolls() -> pd.DataFrame:
     """Read every stored schedule from the current IonBus snapshot."""
     dataset = CacheRegistry.instance().get_dataset("futures.reference.rolls")
     if dataset is None:
         raise ValueError("Register a futures cache or supply rolls")
     dataset.refresh()
-    return dataset.read_data()
+    return _normalize_roll_columns(dataset.read_data())
 
 
 def get_roll_info(
@@ -54,7 +75,7 @@ def get_roll_info(
             f"No roll schedule for {root} {series_number}, {name=}"
         )
 
-    schedule = _validate_schedule(selected)
+    schedule = _validate_schedule(_normalize_roll_columns(selected))
     parsed = _parse_anchor(anchor)
     schedule["adjustment_anchor"] = str(parsed)
     pivot = _anchor_index(schedule, parsed)

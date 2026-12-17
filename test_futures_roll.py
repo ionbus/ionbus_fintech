@@ -64,18 +64,21 @@ class RollTests(unittest.TestCase):
         first = self.calc(data)
         self.assertEqual(first.series_number.tolist(), [1, 1])
         self.assertEqual(first["name"].tolist(), ["Charles 1"] * 2)
-        self.assertEqual(first.anchor_id.dropna().tolist(), ["H"])
+        self.assertEqual(first.trigger_id.dropna().tolist(), ["H"])
         with self.assertRaisesRegex(ValueError, "name"):
             self.calc(data, replace(self.rule, name="Bob2"), existing=first)
-        legacy = first.iloc[:-1].drop(
-            columns=[
-                "series_number",
-                "name",
-                "anchor_id",
-                "contract_id",
-                "start_inclusive",
-                "end_inclusive",
-            ]
+        legacy = (
+            first.iloc[:-1]
+            .rename(columns={"contract_id": "front_id"})
+            .drop(
+                columns=[
+                    "series_number",
+                    "name",
+                    "trigger_id",
+                    "start_inclusive",
+                    "end_inclusive",
+                ]
+            )
         )
         pd.testing.assert_frame_equal(self.calc(data, existing=legacy), first)
         for saved in (first, legacy):
@@ -89,6 +92,29 @@ class RollTests(unittest.TestCase):
         self.assertTrue(
             self.calc(data, replace(self.rule, series_number=10)).empty
         )
+
+    def test_resume_legacy_holdings_with_renamed_price_column(self) -> None:
+        data = bars(("2025-03-14", "H", 2), ("2025-03-14", "M", 3))
+        first = self.calc(data)
+        legacy = first.rename(columns={"trigger_id": "anchor_id"}).assign(
+            front_id=["H", None], price_field="close"
+        )
+        later = bars(("2025-06-13", "M", 4), ("2025-06-13", "U", 7))
+        updated = calculate_rolling_frame(
+            later.rename(columns={"close": "last"}),
+            self.chain,
+            self.rule,
+            existing=legacy,
+            price_field="last",
+        )
+        pd.testing.assert_frame_equal(
+            updated, self.calc(pd.concat([data, later]))
+        )
+        self.assertTrue(
+            {"price_field", "anchor_id", "front_id"}.isdisjoint(updated)
+        )
+        with self.assertRaisesRegex(ValueError, "Conflicting front_id"):
+            self.calc(data, existing=legacy.assign(front_id=["M", None]))
 
     def test_ranked_pairs_search_independently(self) -> None:
         months = pd.date_range("2025-03-01", periods=12, freq="MS")
@@ -128,13 +154,13 @@ class RollTests(unittest.TestCase):
         self.assertEqual(first.roll_date.iloc[0], pd.Timestamp("2025-03-14"))
         self.assertEqual(tenth.target_date.iloc[0], first.target_date.iloc[0])
         self.assertEqual(tenth.roll_date.iloc[0], pd.Timestamp("2025-03-13"))
-        self.assertEqual(tenth.anchor_id.iloc[:-1].tolist(), ["C1"])
+        self.assertEqual(tenth.trigger_id.iloc[:-1].tolist(), ["C1"])
         self.assertEqual(tenth.factor.iloc[0], 63 / 60)
         with self.assertWarnsRegex(RollBreakWarning, "C10 to C11"):
             self.assertTrue(compute(march.iloc[:3], 10).empty)
         pd.testing.assert_frame_equal(compute(march.iloc[:3], 1), first)
         full = compute(data, 10, tenth)
-        self.assertEqual(full.front_id.iloc[:-1].tolist(), ["C10", "C11"])
+        self.assertEqual(full.contract_id.iloc[:-1].tolist(), ["C10", "C11"])
         self.assertEqual(full.back_id.iloc[:-1].tolist(), ["C11", "C12"])
         self.assertEqual(full.delta.iloc[:-1].tolist(), [3, 4])
         pd.testing.assert_frame_equal(full, compute(data, 10))
@@ -242,7 +268,13 @@ class RollTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             output = NonDatedParquetDataset(cache_dir=tmp, name="test.rolls")
             path = Path(tmp) / "seed.parquet"
-            others.to_parquet(path, index=False)
+            legacy = others.rename(
+                columns={"trigger_id": "anchor_id"}
+            ).assign(
+                front_id=others.contract_id.where(others.back_id.notna()),
+                price_field="close",
+            )
+            legacy.to_parquet(path, index=False)
             output.import_snapshot(
                 path, provenance={"daily_dataset": "test.daily"}
             )
@@ -366,6 +398,7 @@ class SeriesTests(unittest.TestCase):
         original = self.rolls.assign(
             front_id=list("HMUZ"),
             anchor_id=list("HMUZ"),
+            price_field="close",
             back_id=["M", "U", "Z", None],
         )
         reordered = get_roll_info("ES.Index", rolls=original)
@@ -377,12 +410,12 @@ class SeriesTests(unittest.TestCase):
                 "name",
                 "delta",
                 "factor",
-                "front_id",
-                "anchor_id",
+                "trigger_id",
                 "adjustment_anchor",
             ],
         )
-        ids = ["front_id", "anchor_id", "back_id"]
+        ids = ["contract_id", "trigger_id", "back_id"]
+        original = original.rename(columns={"anchor_id": "trigger_id"})
         pd.testing.assert_frame_equal(
             reordered.reindex(columns=ids), original.reindex(columns=ids)
         )
