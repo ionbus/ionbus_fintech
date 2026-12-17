@@ -17,8 +17,7 @@ with app.setup:
 
     # The repository root is the package directory.
     _parent = str(Path(__file__).resolve().parents[1])
-    if _parent not in sys.path:
-        sys.path.insert(0, _parent)
+    sys.path.append(_parent)
 
     from ionbus_fintech.futures_roll import ( # noqa: E402
         Adjustment,
