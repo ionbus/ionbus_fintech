@@ -1,13 +1,33 @@
 # Fill allocations
 
-`FillAllocator` tracks one order. Supply a whole-share quantity and a
+## Why use a fill allocator?
+
+`FillAllocator` lets you allocate each fill as it arrives so you can
+immediately update each group’s positions, intraday risk, and P&L.
+An allocation group can represent an account, a fund, a strategy, or
+a combination such as a strategy within a particular fund.
+
+**Allocating fills throughout the day gives each group the same number
+of shares as allocating the day's total once at the close.** This holds
+even if the order fills only partially. The allocator tracks what each
+group has already received so that rounding each fill to whole shares
+doesn't keep favoring the same group.
+
+The guarantee applies to share counts. To preserve execution prices for
+P&L, allocate each fill at its actual price. See
+[Why we use Webster’s method](#why-we-use-websters-method) for the details.
+
+## Getting started
+
+Each allocator tracks one order. Supply a whole-share quantity and a
 dictionary of positive, finite relative weights. Weights of 0.4 and 0.6
 work the same way as 40 and 60. In a tie, the earlier group in the
 dictionary gets the extra share.
 
-Use `int`, `float`, `Fraction` or `Decimal` values. Invalid weights,
-including booleans and numeric strings, raise `ValueError` with the
-group name and offending value.
+Weights can be `int`, `float`, `Fraction` or `Decimal` values. NumPy integer
+and floating-point scalars also work for weights and prices. Quantities
+must be Python or NumPy integers. Invalid weights, including booleans
+and numeric strings, raise `ValueError` with the group name and value.
 
 ```python
 from fill_allocator import FillAllocator
@@ -29,10 +49,19 @@ Each `add()` returns just that batch, including zero quantities. It
 preserves all prior assignments. To keep execution prices distinct, call
 `add()` once per price. `fills` records each batch.
 
-`average_prices` reports each group's share-weighted average when every
-fill has a price. A group with no shares gets `None`. If any batch lacks
-a price, **all groups get `None`**, even after later priced fills. A
-price of zero counts as a price.
+**Use `average_prices` for display only.** Mark P&L from the actual
+execution prices and allocated quantities. With a complete fill history,
+the allocator calculates averages directly from the executions. Restarting
+from a rounded average can introduce a small error that grows with the
+number of shares.
+
+Prices are optional. If you need averages, supply the price when calling
+`add()`. You cannot attach a price to a batch later. Zero is a valid price.
+
+With complete pricing, `average_prices` reports each group's share-weighted
+average. A group with no shares gets `None`. If any batch lacks a price,
+both `average_prices` and `px_qty_sum` return **`None` for every group**,
+even after later priced fills or a full-state restart.
 
 ## Why we use Webster’s method
 
@@ -129,17 +158,58 @@ at twelve. One batch of twelve produces the same result.
 
 To resume from known allocations, pass `filled=` with cumulative share
 counts. Missing groups start at zero. Keep the original group order for
-tie-breaking. These initial counts have no price history. Counts above a
-group target or the order quantity are accepted. The allocator preserves
-them and applies Webster’s rule to future shares from that starting point.
+tie-breaking. Counts above a group target or the order quantity are
+accepted. The allocator preserves them and applies Webster’s rule to
+future shares from that starting point.
+
+**For a compact restart, save `order.px_qty_sum` alongside `order.filled`.**
+Pass both back at full precision to preserve the accuracy of the displayed
+average fill prices. This avoids reconstructing totals from rounded averages.
 
 ```python
-resumed = FillAllocator(10_000, weights, filled=order.filled)
-next_batch = resumed.add(100)
+resumed = FillAllocator(
+    10_000, weights, filled=order.filled, px_qty_sum=order.px_qty_sum
+)
+next_batch = resumed.add(100, price=50.75)
 ```
 
-To preserve prices, batch history and group order, save the state after
-each batch and restore it on restart. The caller handles storage.
+### Carrying prices forward
+
+Along with `filled=`, you can pass **one** of two dictionaries keyed by
+group. Passing both raises `ValueError`.
+
+- **Recommended** — `px_qty_sum=` takes each group's sum of execution
+  price times shares allocated to that group across all previous fills.
+- **Fallback** — Use `average_prices=` if you only have each group's
+  weighted average. The allocator multiplies it by the group's initial
+  share count.
+
+For example, two shares at 10 and one at 11 give a price sum of 31.
+Restarting with an average rounded to 10.33 reconstructs only 30.99.
+
+```python
+by_sum = FillAllocator(10, {"A": 1}, filled={"A": 3}, px_qty_sum={"A": 31})
+by_average = FillAllocator(
+    10, {"A": 1}, filled={"A": 3}, average_prices={"A": 10.33}
+)
+assert by_sum.average_prices["A"] == 31 / 3
+assert by_average.average_prices["A"] == 10.33
+```
+
+If you supply either dictionary, include **every group with filled
+shares**. Omitting one raises `ValueError`. Use an explicit `None` for
+an unknown price. Groups with no shares can be omitted.
+
+If any prior shares lack pricing, including when you supply counts
+alone, `px_qty_sum` and `average_prices` return `None` for every group.
+You can still allocate new fills. Prices never affect share assignments.
+
+### Restoring the full state
+
+Floating-point sums can differ slightly when you combine a saved subtotal
+with later fills. To reproduce the uninterrupted calculation exactly, save
+the full state after each batch. This preserves the individual executions
+and group order. The caller handles storage.
 
 ```python
 import json
@@ -185,14 +255,16 @@ counts to preserve shares already assigned.
 original = FillAllocator(10_000, {"A": 60, "B": 40})
 original.add(4_000, price=50.25)
 
-revised = FillAllocator(10_000, {"A": 50, "B": 50}, filled=original.filled)
-assert revised.add(800) == {"A": 0, "B": 800}
+revised = FillAllocator(
+    10_000, {"A": 50, "B": 50},
+    filled=original.filled, px_qty_sum=original.px_qty_sum,
+)
+assert revised.add(800, price=50.50) == {"A": 0, "B": 800}
 assert revised.filled == {"A": 2_400, "B": 2_400}
 ```
 
 Keep the original allocator or its saved state for earlier batches and
-prices. Passing any nonzero counts through `filled=` leaves the new
-allocator without prices for those shares, so `average_prices` returns
-`None` for every group.
+prices. The new allocator carries forward the counts and price sums.
+Its `fills` list starts with the first batch after the change.
 
 [Back to IonBus Fintech](../README.md)

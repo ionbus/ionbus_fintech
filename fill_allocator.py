@@ -6,8 +6,14 @@ from collections.abc import Mapping
 from decimal import Decimal
 from fractions import Fraction
 from heapq import heappop, heappush
+from itertools import chain
 from math import floor, fsum, isfinite
-from typing import TypedDict
+from typing import NotRequired, TypedDict
+
+from numpy import floating, integer
+
+_Quantity = int | integer
+_Price = float | integer | floating
 
 
 class Fill(TypedDict):
@@ -24,6 +30,8 @@ class AllocatorState(TypedDict):
     quantity: int
     groups: list[list[str]]
     initial: dict[str, int]
+    initial_px_qty_sum: NotRequired[dict[str, float | None]]
+    initial_price_sums: NotRequired[dict[str, float]]  # Legacy snapshots
     fills: list[Fill]
 
 
@@ -82,39 +90,56 @@ def _apportion(
     return counts
 
 
-def _check_price(price: float | None) -> None:
-    if price is not None and (
+def _quantity(value: _Quantity, *, minimum: int = 1) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, integer))
+        or value < minimum
+    ):
+        raise ValueError(f"Quantity must be an integer of at least {minimum}")
+    return int(value)
+
+
+def _price(price: _Price) -> float:
+    if (
         isinstance(price, bool)
-        or not isinstance(price, (int, float))
+        or not isinstance(price, (int, float, integer, floating))
         or not isfinite(price)
     ):
-        raise ValueError("price must be finite or None")
+        raise ValueError(f"Expected a finite numeric price, got {price!r}")
+    return float(price)
 
 
 class FillAllocator:
     """Use Webster allocation to give the same counts for any batch split.
 
     Supply positive relative weights in tie-break order. Optional filled
-    quantities are authoritative and have no associated price history.
+    quantities are authoritative. Prefer px_qty_sum by group on restart.
+    Supply average_prices only if the sums are unavailable.
     """
 
     def __init__(
         self,
-        quantity: int,
-        weights: Mapping[str, float | Fraction | Decimal],
+        quantity: _Quantity,
+        weights: Mapping[str, _Price | Fraction | Decimal],
         *,
-        filled: Mapping[str, int] | None = None,
+        filled: Mapping[str, _Quantity] | None = None,
+        average_prices: Mapping[str, _Price | None] | None = None,
+        px_qty_sum: Mapping[str, _Price | None] | None = None,
     ) -> None:
-        if type(quantity) is not int or quantity <= 0:
-            raise ValueError("quantity must be a positive whole number")
+        self._quantity = _quantity(quantity)
         if not weights or any(
             not isinstance(key, str) or not key.strip() for key in weights
         ):
             raise ValueError("Supply at least one nonempty group name")
-        self._quantity = quantity
         self._groups = tuple(weights)
         self._weights: list[Fraction] = []
         for group, value in weights.items():
+            if isinstance(value, integer):
+                value = int(value)
+            elif isinstance(value, floating):
+                # Preserve decimal ties such as float32(0.4) versus 0.4.
+                value = Decimal(str(value))
             if (
                 isinstance(value, bool)
                 or not isinstance(value, (int, float, Fraction, Decimal))
@@ -132,21 +157,53 @@ class FillAllocator:
                 else Fraction(value)
             )
         self._targets = _apportion(
-            quantity, self._weights, [0] * len(weights)
+            self._quantity, self._weights, [0] * len(weights)
         )
         self._initial = self._counts(filled or {})
         self._filled = self._initial.copy()
+        self._initial_px_qty_sum = self._restart_sums(
+            average_prices, px_qty_sum
+        )
         self._fills: list[Fill] = []
 
-    def _counts(self, values: Mapping[str, int]) -> list[int]:
+    def _restart_sums(
+        self,
+        averages: Mapping[str, _Price | None] | None,
+        sums: Mapping[str, _Price | None] | None,
+    ) -> dict[str, float]:
+        if averages is not None and sums is not None:
+            raise ValueError("Supply average_prices or px_qty_sum, not both")
+        values = averages if averages is not None else sums
+        totals: dict[str, float] = {}
+        if values is None:
+            return totals
+        counts = self.filled
+        for group, shares in counts.items():
+            if shares and group not in values:
+                raise ValueError(
+                    f"Missing restart price for {group!r}. "
+                    "Use None for an unknown price."
+                )
+        for group, value in values.items():
+            if group not in counts:
+                raise ValueError(
+                    f"Unknown group in restart prices: {group!r}"
+                )
+            if value is None:
+                continue
+            price = _price(value)
+            shares = counts[group]
+            if not shares and price != 0:
+                raise ValueError(f"No filled shares for {group!r}")
+            totals[group] = (
+                _price(shares * price) if averages is not None else price
+            )
+        return totals
+
+    def _counts(self, values: Mapping[str, _Quantity]) -> list[int]:
         if set(values).difference(self._groups):
             raise ValueError("Unknown group in allocation")
-        counts = [values.get(group, 0) for group in self._groups]
-        if any(type(n) is not int or n < 0 for n in counts):
-            raise ValueError(
-                "Allocated quantities must be nonnegative integers"
-            )
-        return counts
+        return [_quantity(values.get(g, 0), minimum=0) for g in self._groups]
 
     def _by_group(self, counts: list[int]) -> dict[str, int]:
         return dict(zip(self._groups, counts, strict=True))
@@ -187,31 +244,50 @@ class FillAllocator:
         ]
 
     @property
-    def average_prices(self) -> dict[str, float | None]:
-        """Return group averages only when every share has a price."""
+    def px_qty_sum(self) -> dict[str, float | None]:
+        """Sum price times allocated shares by group, including prior fills."""
+        initial = self._initial_px_qty_sum
+        if any(
+            n and g not in initial
+            for g, n in zip(self._groups, self._initial, strict=True)
+        ):
+            return dict.fromkeys(self._groups)
         priced = [
             (f["allocations"], f["price"])
             for f in self._fills
             if f["price"] is not None
         ]
-        if any(self._initial) or len(priced) != len(self._fills):
+        if len(priced) != len(self._fills):
             return dict.fromkeys(self._groups)
         return {
+            group: fsum(
+                chain(
+                    (initial.get(group, 0.0),),
+                    (batch[group] * price for batch, price in priced),
+                )
+            )
+            for group in self._groups
+        }
+
+    @property
+    def average_prices(self) -> dict[str, float | None]:
+        """Display only. Rounded restart averages can distort P&L."""
+        counts = self.filled
+        return {
             group: (
-                fsum(batch[group] * price for batch, price in priced) / shares
-                if shares
+                total / counts[group]
+                if total is not None and counts[group]
                 else None
             )
-            for group, shares in self.filled.items()
+            for group, total in self.px_qty_sum.items()
         }
 
     def add(
-        self, quantity: int, price: float | None = None
+        self, quantity: _Quantity, price: _Price | None = None
     ) -> dict[str, int]:
         """Allocate one batch and return just its shares for each group."""
-        if type(quantity) is not int or quantity <= 0:
-            raise ValueError("Fill quantity must be a positive integer")
-        _check_price(price)
+        quantity = _quantity(quantity)
+        price = None if price is None else _price(price)
         # Keep the original weights even after the order is fully filled.
         counts = _apportion(
             self.total_filled + quantity, self._weights, self._filled
@@ -234,6 +310,9 @@ class FillAllocator:
                 for g, w in zip(self._groups, self._weights, strict=True)
             ],
             initial=self._by_group(self._initial),
+            initial_px_qty_sum={
+                g: self._initial_px_qty_sum.get(g) for g in self._groups
+            },
             fills=self.fills,
         )
 
@@ -243,19 +322,26 @@ class FillAllocator:
         weights = {g: Fraction(w) for g, w in state["groups"]}
         if len(weights) != len(state["groups"]):
             raise ValueError("Duplicate group in saved state")
-        obj = cls(state["quantity"], weights, filled=state["initial"])
+        sums = state.get("initial_px_qty_sum")
+        if sums is None and "initial_price_sums" in state:
+            # Older snapshots omitted groups with unknown prices.
+            sums = dict.fromkeys(weights, None)
+            sums.update(state["initial_price_sums"])
+        obj = cls(
+            state["quantity"],
+            weights,
+            filled=state["initial"],
+            px_qty_sum=sums,
+        )
         for fill in state["fills"]:
             counts = obj._counts(fill["allocations"])
-            quantity, price = fill["quantity"], fill["price"]
-            if (
-                type(quantity) is not int
-                or quantity <= 0
-                or sum(counts) != quantity
-            ):
+            quantity = _quantity(fill["quantity"])
+            price = fill["price"]
+            if sum(counts) != quantity:
                 raise ValueError(
                     "Saved allocations must sum to the fill quantity"
                 )
-            _check_price(price)
+            price = None if price is None else _price(price)
             obj._filled = [
                 n + x for n, x in zip(obj._filled, counts, strict=True)
             ]

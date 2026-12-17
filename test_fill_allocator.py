@@ -10,6 +10,8 @@ from itertools import product
 from random import Random
 from typing import Any
 
+import numpy as np
+
 from fill_allocator import FillAllocator, _apportion
 
 
@@ -235,6 +237,153 @@ class FillAllocatorTests(unittest.TestCase):
         batch = allocator.add(2, price=10)
         self.assertEqual(batch, {"Z": 0, "A": 2})
         self.assertEqual(allocator.average_prices, {"Z": None, "A": None})
+
+    def test_restart_with_px_qty_sum_or_averages(self) -> None:
+        weights = {"A": 1, "B": 1}
+        original = FillAllocator(10, weights)
+        original.add(2, price=10)
+        original.add(1, price=16)
+        self.assertEqual(original.px_qty_sum, {"A": 26, "B": 10})
+        for resumed in (
+            FillAllocator(
+                10,
+                weights,
+                filled=original.filled,
+                px_qty_sum=original.px_qty_sum,
+            ),
+            FillAllocator(
+                10,
+                weights,
+                filled=original.filled,
+                average_prices=original.average_prices,
+            ),
+        ):
+            self.assertEqual(resumed.fills, [])
+            self.assertEqual(resumed.average_prices, {"A": 13, "B": 10})
+            self.assertEqual(resumed.add(1, price=20), {"A": 0, "B": 1})
+            state = json.loads(json.dumps(resumed.to_state()))
+            restored = FillAllocator.from_state(state)
+            self.assertEqual(restored.px_qty_sum, {"A": 26, "B": 30})
+            self.assertEqual(restored.average_prices, {"A": 13, "B": 15})
+            restored.add(1)
+            self.assertEqual(restored.average_prices, {"A": None, "B": None})
+            self.assertEqual(restored.px_qty_sum, {"A": None, "B": None})
+
+    def test_price_sum_avoids_rounded_average_error(self) -> None:
+        order = FillAllocator(10, {"A": 1})
+        order.add(2, price=10)
+        order.add(1, price=11)
+        resumed = FillAllocator(
+            10, {"A": 1}, filled=order.filled, px_qty_sum=order.px_qty_sum
+        )
+        rounded = FillAllocator(
+            10, {"A": 1}, filled=order.filled, average_prices={"A": 10.33}
+        )
+        for allocator in (order, resumed, rounded):
+            allocator.add(1, price=12)
+        self.assertEqual(resumed.average_prices, order.average_prices)
+        self.assertEqual(resumed.average_prices, {"A": 10.75})
+        self.assertNotEqual(rounded.average_prices, order.average_prices)
+
+    def test_partial_restart_prices(self) -> None:
+        weights = {"A": 1, "B": 1}
+        order = FillAllocator(
+            10, weights, filled={"A": 1}, average_prices={"A": 0, "B": None}
+        )
+        order.add(1, price=-2)
+        self.assertEqual(order.average_prices, {"A": 0, "B": -2})
+        with self.assertRaisesRegex(ValueError, "Missing.*'B'"):
+            FillAllocator(
+                10, weights, filled=order.filled, px_qty_sum={"A": 0}
+            )
+        with self.assertRaisesRegex(ValueError, "Missing.*'B'"):
+            FillAllocator(
+                10, weights, filled=order.filled, average_prices={"A": 0}
+            )
+        partial = FillAllocator(
+            10, weights, filled=order.filled, px_qty_sum={"A": 0, "B": None}
+        )
+        self.assertEqual(partial.average_prices, {"A": None, "B": None})
+        legacy = partial.to_state()
+        self.assertEqual(
+            FillAllocator.from_state(legacy).average_prices,
+            partial.average_prices,
+        )
+        legacy.pop("initial_px_qty_sum", None)
+        self.assertEqual(
+            FillAllocator.from_state(legacy).average_prices,
+            {"A": None, "B": None},
+        )
+        legacy["initial_price_sums"] = {"A": 0}
+        self.assertEqual(
+            FillAllocator.from_state(legacy).average_prices,
+            {"A": None, "B": None},
+        )
+
+    def test_restart_can_omit_unfilled_group_prices(self) -> None:
+        weights = {"A": 1, "B": 1}
+        for order in (
+            FillAllocator(
+                10,
+                weights,
+                filled={"A": 2},
+                average_prices={"A": np.float32(12.5)},
+            ),
+            FillAllocator(
+                10, weights, filled={"A": 2}, px_qty_sum={"A": np.int64(25)}
+            ),
+        ):
+            self.assertEqual(order.average_prices, {"A": 12.5, "B": None})
+            restored = FillAllocator.from_state(
+                json.loads(json.dumps(order.to_state()))
+            )
+            self.assertEqual(restored.add(2, price=11), {"A": 0, "B": 2})
+            self.assertEqual(restored.average_prices, {"A": 12.5, "B": 11})
+
+    def test_numpy_scalars_and_legacy_price_sums(self) -> None:
+        order = FillAllocator(
+            np.int64(10),
+            {"A": np.float32(1), "B": np.int64(1)},
+            filled={"A": np.int64(1)},
+            px_qty_sum={"A": np.float32(12.5)},
+        )
+        order.add(np.int32(1), price=np.int64(10))
+        order.add(np.uint64(2), price=np.float32(11.5))
+        self.assertEqual(order.px_qty_sum, {"A": 24, "B": 21.5})
+        state = order.to_state()
+        self.assertNotIn("initial_price_sums", state)
+        restored = FillAllocator.from_state(json.loads(json.dumps(state)))
+        self.assertEqual(restored.average_prices, order.average_prices)
+        state.pop("initial_px_qty_sum")
+        state["initial_price_sums"] = {"A": 12.5}
+        self.assertEqual(
+            FillAllocator.from_state(state).px_qty_sum, order.px_qty_sum
+        )
+        invalid_prices: list[Any] = [np.bool_(True), np.float32("nan")]
+        for invalid in invalid_prices:
+            with self.assertRaises(ValueError):
+                order.add(1, price=invalid)
+
+    def test_numpy_weight_tie(self) -> None:
+        order = FillAllocator(1, {"A": 0.4, "B": np.float32(0.4)})
+        self.assertEqual(order.add(1), {"A": 1, "B": 0})
+
+    def test_invalid_restart_prices(self) -> None:
+        with self.assertRaisesRegex(ValueError, "both"):
+            FillAllocator(
+                10,
+                {"A": 1},
+                filled={"A": 1},
+                px_qty_sum={"A": 0},
+                average_prices={"A": 0},
+            )
+        for values in ({"B": 1}, {"A": True}, {"A": float("inf")}):
+            with self.assertRaises(ValueError):
+                FillAllocator(
+                    10, {"A": 1}, filled={"A": 1}, px_qty_sum=values
+                )
+        with self.assertRaises(ValueError):
+            FillAllocator(10, {"A": 1}, px_qty_sum={"A": 1})
 
     def test_prices_and_json_restart(self) -> None:
         allocator = FillAllocator(100, {"Z": 1, "A": 1})
