@@ -3,10 +3,18 @@
 Build continuous futures series and allocate whole-share fills across
 accounts, funds, and strategies. Requires Python 3.11 or later.
 
-## Install
+## Installation
+
+### PyPI
 
 ```bash
 python -m pip install ionbus-fintech
+```
+
+### Conda
+
+```bash
+conda install -c ionbus -c conda-forge ionbus-fintech
 ```
 
 ## Allocate fills

@@ -12,15 +12,22 @@ order fills.
 
 ## Installation
 
-Use Python 3.11 or later. From a checkout, install in editable mode with
-`python -m pip install -e .`. Include the optional notebook dependencies
-with `python -m pip install -e ".[notebook]"`.
+Requires Python 3.11 or later.
 
-After publication, install with `python -m pip install ionbus-fintech` or
-`conda install -c ionbus -c conda-forge ionbus-fintech`.
+### PyPI
+
+```bash
+python -m pip install ionbus-fintech
+```
+
+### Conda
+
+```bash
+conda install -c ionbus -c conda-forge ionbus-fintech
+```
+
+## Usage
 
 ```python
 from ionbus_fintech import FillAllocator, RollRule, get_rolled_series
 ```
-
-See the [release guide](RELEASING.md) for local builds and publishing.
