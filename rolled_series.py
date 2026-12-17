@@ -28,8 +28,14 @@ def get_roll_info(
     name: str | None = None,
     *,
     rolls: pd.DataFrame | None = None,
+    anchor: Anchor | str | date = "end",
 ) -> pd.DataFrame:
-    """Select one schedule from the cache or an already loaded collection."""
+    """Return holdings with inclusive start and end dates and adjustments.
+
+    A missing end keeps the final contract open. Cumulative adjustments
+    apply to the current holding, while delta and factor describe its roll
+    into back_id.
+    """
     if type(series_number) is not int or not 1 <= series_number <= 10:
         raise ValueError("series_number must be an integer from 1 to 10")
     if rolls is None:
@@ -48,14 +54,54 @@ def get_roll_info(
             f"No roll schedule for {root} {series_number}, {name=}"
         )
 
-    return selected.reset_index(drop=True)
+    schedule = _validate_schedule(selected)
+    parsed = _parse_anchor(anchor)
+    schedule["adjustment_anchor"] = str(parsed)
+    pivot = _anchor_index(schedule, parsed)
+    if "back_id" not in schedule:
+        schedule["back_id"] = schedule.contract_id.shift(-1)
+    for field, output in (
+        ("delta", "cum_additive_factor"),
+        ("factor", "cum_mult_factor"),
+    ):
+        values = np.full(len(schedule) - 1, np.nan)
+        if field in schedule:
+            values = (
+                schedule[field]
+                .iloc[:-1]
+                .to_numpy(dtype=float, na_value=np.nan, copy=True)
+            )
+        # An unusable ratio must not prevent inspecting an additive roll.
+        values[~np.isfinite(values)] = np.nan
+        if field == "factor":
+            values[values <= 0] = np.nan
+        schedule[output] = _accumulate(
+            values, pivot, multiplicative=field == "factor"
+        )
+    first = [
+        "contract_id",
+        "back_id",
+        "start",
+        "end",
+        "cum_additive_factor",
+        "cum_mult_factor",
+    ]
+    return schedule.reindex(
+        columns=first + [c for c in schedule if c not in first]
+    )
 
 
 def _validate_schedule(roll_info: pd.DataFrame) -> pd.DataFrame:
     """Check a single schedule without requiring generator metadata."""
     if roll_info.empty:
         raise ValueError("roll_info must contain at least one holding")
-    required = {"root", "contract_id", "start_inclusive", "end_inclusive"}
+    # Stored schedules may use the original explicit date names.
+    aliases = {"start_inclusive": "start", "end_inclusive": "end"}
+    for old, new in aliases.items():
+        if old in roll_info and new in roll_info:
+            raise ValueError(f"Supply only one of {old} and {new}")
+    roll_info = roll_info.rename(columns=aliases)
+    required = {"root", "contract_id", "start", "end"}
     if missing := required.difference(roll_info.columns):
         raise ValueError(f"Missing holding period columns: {sorted(missing)}")
     for field in ("root", "series_number", "name"):
@@ -70,10 +116,10 @@ def _validate_schedule(roll_info: pd.DataFrame) -> pd.DataFrame:
     if not isinstance(root, str) or not root.strip():
         raise ValueError("Expected a nonempty root")
     selected = roll_info.copy()
-    for field in ("start_inclusive", "end_inclusive"):
+    for field in ("start", "end"):
         selected[field] = pd.to_datetime(selected[field]).dt.normalize()
-    selected = selected.sort_values("start_inclusive", ignore_index=True)
-    starts, ends = selected.start_inclusive, selected.end_inclusive
+    selected = selected.sort_values("start", ignore_index=True)
+    starts, ends = selected.start, selected.end
     if starts.isna().any() or selected.contract_id.isna().any():
         raise ValueError(
             "Holding periods require start dates and contract IDs"
@@ -147,11 +193,33 @@ def _roll_factors(
     )
     detail = (
         f"{row.contract_id} to {schedule.contract_id.iloc[index + 1]} "
-        f"on {row.end_inclusive:%Y-%m-%d}, factor={values[index]}"
+        f"on {row.end:%Y-%m-%d}, factor={values[index]}"
     )
     if prices:
         detail += f", {prices}"
     raise ValueError(f"{reason} ({detail})")
+
+
+def _anchor_index(schedule: pd.DataFrame, anchor: Anchor | date) -> int:
+    # The last holding has no outgoing transition.
+    transitions = schedule.iloc[:-1]
+    if isinstance(anchor, date):
+        # Count transitions strictly before the date. This also maps
+        # out-of-range dates to the first or last holding.
+        return int(
+            transitions.end.searchsorted(pd.Timestamp(anchor), side="left")
+        )
+    return 0 if anchor == Anchor.START else len(transitions)
+
+
+def _accumulate(
+    values: np.ndarray, pivot: int, *, multiplicative: bool
+) -> np.ndarray:
+    """Apply outgoing moves before the anchor and invert them after it."""
+    before, after = values[:pivot][::-1], values[pivot:]
+    if multiplicative:
+        return np.r_[before.cumprod()[::-1], 1.0, 1.0 / after.cumprod()]
+    return np.r_[before.cumsum()[::-1], 0.0, -after.cumsum()]
 
 
 def _offsets(
@@ -161,19 +229,9 @@ def _offsets(
     extreme_factor: float,
     allow_extreme_factors: bool,
 ) -> np.ndarray:
-    """Keep the anchor contract unchanged and adjust in both directions."""
-    # The last holding has no outgoing transition.
+    """Validate the selected method before applying it to prices."""
     transitions = schedule.iloc[:-1]
-    if isinstance(anchor, date):
-        # Count transitions strictly before the date. This also maps
-        # out-of-range dates to the first or last holding.
-        pivot = int(
-            transitions.end_inclusive.searchsorted(
-                pd.Timestamp(anchor), side="left"
-            )
-        )
-    else:
-        pivot = 0 if anchor == Anchor.START else len(transitions)
+    pivot = _anchor_index(schedule, anchor)
     if transitions.empty:
         return np.array(
             [1.0 if adjustment == Adjustment.MULTIPLICATIVE else 0.0]
@@ -184,20 +242,12 @@ def _offsets(
         deltas = transitions.delta.to_numpy(dtype=float)
         if not np.isfinite(deltas).all():
             raise ValueError("Additive rolls require finite deltas")
-        return np.r_[
-            deltas[:pivot][::-1].cumsum()[::-1],
-            0.0,
-            -deltas[pivot:].cumsum(),
-        ]
+        return _accumulate(deltas, pivot, multiplicative=False)
     elif adjustment == Adjustment.MULTIPLICATIVE:
         factors = _roll_factors(
             schedule, extreme_factor, allow_extreme_factors
         )
-        return np.r_[
-            factors[:pivot][::-1].cumprod()[::-1],
-            1.0,
-            1.0 / factors[pivot:].cumprod(),
-        ]
+        return _accumulate(factors, pivot, multiplicative=True)
     return np.zeros(len(schedule))
 
 
@@ -211,8 +261,8 @@ def _roll_query(root: str, timestamp_column: str | None) -> str:
     return f"""
         SELECT b.*, p.roll_offset
         FROM bars_to_roll b JOIN periods p ON b.contract_id = p.contract_id
-         AND b.date BETWEEN p.start_inclusive
-                        AND COALESCE(p.end_inclusive, DATE 'infinity')
+         AND b.date BETWEEN p."start"
+                        AND COALESCE(p."end", DATE 'infinity')
         WHERE b.root = '{root_literal}'
         ORDER BY {order_by}
     """
@@ -223,7 +273,7 @@ def get_rolled_series(
     roll_info: pd.DataFrame,
     *,
     adjustment: Adjustment | str = Adjustment.ADDITIVE,
-    anchor: Anchor | str | date = Anchor.END,
+    anchor: Anchor | str | date | None = None,
     timestamp_column: str | None = None,
     extreme_factor: float = 2.0,
     allow_extreme_factors: bool = False,
@@ -237,6 +287,7 @@ def get_rolled_series(
     allow_extreme_factors to bypass only the inclusive range
     [1 / extreme_factor, extreme_factor].
     Return the original bar prices with adjusted_close alongside close.
+    Default to the schedule's adjustment_anchor, or end if absent.
     Anchor the full schedule to its first or last contract, or supply a
     date to keep that holding unchanged. Only roll_info sets the anchor,
     even when the dataset excludes the anchor date.
@@ -245,7 +296,11 @@ def get_rolled_series(
     schedule = _validate_schedule(roll_info)
     root = schedule["root"].iloc[0]
     adjustment = Adjustment(adjustment)
-    anchor = _parse_anchor(anchor)
+    if anchor is None and "adjustment_anchor" in schedule:
+        if schedule.adjustment_anchor.nunique(dropna=False) != 1:
+            raise ValueError("Expected one adjustment_anchor per schedule")
+        anchor = schedule.adjustment_anchor.iloc[0]
+    anchor = _parse_anchor(Anchor.END if anchor is None else anchor)
     if (
         timestamp_column is not None
         and timestamp_column not in dataset.schema.names
@@ -255,9 +310,9 @@ def get_rolled_series(
     offsets = _offsets(
         schedule, adjustment, anchor, extreme_factor, allow_extreme_factors
     )
-    periods = schedule[
-        ["contract_id", "start_inclusive", "end_inclusive"]
-    ].assign(roll_offset=offsets)
+    periods = schedule[["contract_id", "start", "end"]].assign(
+        roll_offset=offsets
+    )
     # Filter twice deliberately. Arrow prunes files before DuckDB scans.
     # DuckDB 1.0.0 pushed down root equality but missed a two-root IN
     # filter. 1.4.3 pushed down both. The first fixed version is unknown.

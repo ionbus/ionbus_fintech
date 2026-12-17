@@ -216,11 +216,12 @@ contracts and dates by any method. Pass one pandas DataFrame as
 | `root` | Product root used to filter the dataset |
 | `series_number`, `name` | Optional labels for an external schedule |
 | `contract_id` | Contract to read for this interval |
-| `start_inclusive`, `end_inclusive` | First and last exchange dates |
+| `start`, `end` | First and last exchange dates, both inclusive |
 | `delta`, `factor` | Additive gap and price ratio for the transition to the next row |
 
 Only the chosen adjustment column is needed for pricing. The final
-row has no outgoing transition. Its adjustments are unused. The reader
+row has no outgoing transition, so its raw `delta` and `factor` are
+unused. Its cumulative adjustments still apply to its bars. The reader
 never looks up expiry dates, estimates the first start or runs a roll rule.
 
 ### Select a stored schedule
@@ -228,6 +229,15 @@ never looks up expiry dates, estimates the first start or runs a roll rule.
 `get_roll_info(root, series_number=1, name=None)` accepts ranks 1–10.
 With `name=None`, the first name for the matching root and rank wins in
 stored row order. An unknown schedule raises `ValueError`.
+
+The first six columns are `contract_id`, `back_id`, `start`, `end`,
+`cum_additive_factor` and `cum_mult_factor`. All other fields follow.
+`back_id` identifies the next contract. If the input omits that column,
+the reader derives it from the next holding.
+
+Both `start` and `end` include the specified trading date. A missing
+`end` leaves the holding open. Stored schedules and external frames
+using `start_inclusive` and `end_inclusive` are still accepted.
 
 Pass the PyArrow dataset to roll as the first argument. Its rows determine
 the frequency. The same holding schedule works with daily, minute or
@@ -267,7 +277,7 @@ before the next starts, even if that end date falls on a Sunday or holiday.
 ESH2025 includes March 14. ESM2025 starts on Saturday, March 15, even
 if its first available bar is Monday, March 17.
 
-| root | contract_id | start_inclusive | end_inclusive |
+| root | contract_id | start | end |
 | --- | --- | --- | --- |
 | ES.Index | ESH2025 | 2024-12-14 | 2025-03-14 |
 | ES.Index | ESM2025 | 2025-03-15 | NULL |
@@ -282,8 +292,8 @@ SELECT d.*
 FROM futures_daily AS d
 JOIN holding_periods AS h
   ON d.contract_id = h.contract_id
- AND d.date BETWEEN h.start_inclusive
-                AND COALESCE(h.end_inclusive, DATE 'infinity')
+ AND d.date BETWEEN h."start"
+                AND COALESCE(h."end", DATE 'infinity')
 WHERE d.root = ?
 ORDER BY d.date;
 ```
@@ -317,15 +327,25 @@ from datetime import date
 
 from futures_roll import Adjustment, Anchor, get_roll_info, get_rolled_series
 
-roll_info = get_roll_info("ES.Index", 1, "Charles 1")
-es = get_rolled_series(
-    daily, roll_info,
-    adjustment=Adjustment.ADDITIVE, anchor=date(2010, 1, 4),
+roll_info = get_roll_info(
+    "ES.Index", 1, "Charles 1", anchor=date(2010, 1, 4)
 )
+print(roll_info[["contract_id", "cum_additive_factor", "cum_mult_factor"]])
+es = get_rolled_series(daily, roll_info, adjustment=Adjustment.ADDITIVE)
 es.plot(x="date", y=["close", "adjusted_close"], backend="plotly")
 ```
 
-CL.Comdty rejects multiplicative adjustment.
+`get_roll_info` adds three columns in memory. The stored schedule stays
+unchanged. `adjustment_anchor` records the selected anchor. For every
+holding, including the last, additive pricing uses
+`close + cum_additive_factor` and multiplicative pricing uses
+`close * cum_mult_factor`. The anchor holding always has 0 and 1.
+
+`get_rolled_series` uses the schedule's anchor unless you pass an explicit
+`anchor=` override. It recomputes adjustments from the raw transitions.
+Schedules without an anchor default to the end. A missing or nonpositive
+ratio leaves `cum_mult_factor` undefined wherever the calculation crosses
+that roll. Multiplicative pricing still checks all ratios and their limits.
 
 For products that trade near zero, **use additive adjustment only** across
 the entire series. Still record every defined ratio, including negative

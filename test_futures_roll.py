@@ -362,6 +362,92 @@ class SeriesTests(unittest.TestCase):
             self.assertTrue(result.volume.eq(10).all())
             self.assertTrue(result.open_interest.eq(20).all())
 
+    def test_roll_info_layout(self) -> None:
+        original = self.rolls.assign(
+            front_id=list("HMUZ"),
+            anchor_id=list("HMUZ"),
+            back_id=["M", "U", "Z", None],
+        )
+        reordered = get_roll_info("ES.Index", rolls=original)
+        self.assertEqual(
+            reordered.columns[6:].tolist(),
+            [
+                "root",
+                "series_number",
+                "name",
+                "delta",
+                "factor",
+                "front_id",
+                "anchor_id",
+                "adjustment_anchor",
+            ],
+        )
+        ids = ["front_id", "anchor_id", "back_id"]
+        pd.testing.assert_frame_equal(
+            reordered.reindex(columns=ids), original.reindex(columns=ids)
+        )
+        info = get_roll_info("ES.Index", rolls=self.rolls.iloc[::-1])
+        self.assertEqual(
+            info.columns[:6].tolist(),
+            [
+                "contract_id",
+                "back_id",
+                "start",
+                "end",
+                "cum_additive_factor",
+                "cum_mult_factor",
+            ],
+        )
+        self.assertEqual(info.back_id.iloc[:-1].tolist(), list("MUZ"))
+        self.assertTrue(pd.isna(info.back_id.iloc[-1]))
+        self.assertEqual(info.end.iloc[0], pd.Timestamp("2025-03-14"))
+        self.assertEqual(info.start.iloc[1], pd.Timestamp("2025-03-15"))
+        self.assertTrue(pd.isna(info.end.iloc[-1]))
+        self.assertNotIn("start_inclusive", info)
+        self.assertNotIn("end_inclusive", info)
+        pd.testing.assert_frame_equal(
+            get_roll_info("ES.Index", rolls=info), info
+        )
+
+    def test_roll_info_cumulative_adjustments(self) -> None:
+        for anchor, offsets, factors in [
+            ("end", [108, 8, -2, 0], [1.25, 0.625, 0.5, 1]),
+            ("start", [0, -100, -110, -108], [1, 0.5, 0.4, 0.8]),
+            ("2025-06-13", [100, 0, -10, -8], [2, 1, 0.8, 1.6]),
+        ]:
+            info = get_roll_info(
+                "ES.Index", rolls=self.rolls.iloc[::-1], anchor=anchor
+            )
+            self.assertEqual(info.cum_additive_factor.tolist(), offsets)
+            self.assertEqual(info.cum_mult_factor.tolist(), factors)
+            self.assertTrue(pd.isna(info.factor.iloc[-1]))
+            self.assertTrue(pd.isna(info.delta.iloc[-1]))
+            for method in ("additive", "multiplicative"):
+                source = dataset(self.data)
+                expected = get_rolled_series(
+                    source, self.rolls, anchor=anchor, adjustment=method
+                )
+                actual = get_rolled_series(source, info, adjustment=method)
+                pd.testing.assert_frame_equal(actual, expected)
+        self.assertNotIn("cum_mult_factor", self.rolls)
+
+    def test_explicit_anchor_overrides_schedule(self) -> None:
+        info = get_roll_info("ES.Index", rolls=self.rolls, anchor="start")
+        result = get_rolled_series(dataset(self.data), info, anchor="end")
+        self.assertEqual(result.adjusted_close.iloc[-1], 7)
+        self.assertEqual(info.cum_additive_factor.iloc[-1], -108)
+
+    def test_invalid_ratio_does_not_block_additive_inspection(self) -> None:
+        rolls = self.rolls.assign(factor=[2, -1, 0.5, None])
+        info = get_roll_info("ES.Index", rolls=rolls)
+        self.assertTrue(info.cum_mult_factor.iloc[:2].isna().all())
+        self.assertEqual(info.cum_mult_factor.iloc[2:].tolist(), [0.5, 1])
+        self.assertEqual(info.cum_additive_factor.tolist(), [108, 8, -2, 0])
+        with self.assertRaisesRegex(ValueError, "positive finite"):
+            get_rolled_series(
+                dataset(self.data), info, adjustment="multiplicative"
+            )
+
     def test_start_anchor(self) -> None:
         cases: dict[Adjustment, list[float]] = {
             Adjustment.ADDITIVE: [1.0, -92, -60, -59, -106, -105, -101],
