@@ -69,7 +69,7 @@ class RollTests(unittest.TestCase):
             self.calc(data, replace(self.rule, name="Bob2"), existing=first)
         legacy = (
             first.iloc[:-1]
-            .rename(columns={"contract_id": "front_id"})
+            .rename(columns={"cur_id": "front_id"})
             .drop(
                 columns=[
                     "series_number",
@@ -96,9 +96,15 @@ class RollTests(unittest.TestCase):
     def test_resume_legacy_holdings_with_renamed_price_column(self) -> None:
         data = bars(("2025-03-14", "H", 2), ("2025-03-14", "M", 3))
         first = self.calc(data)
-        legacy = first.rename(columns={"trigger_id": "anchor_id"}).assign(
-            front_id=["H", None], price_field="close"
-        )
+        legacy = first.rename(
+            columns={
+                "trigger_id": "anchor_id",
+                "cur_id": "contract_id",
+                "next_id": "back_id",
+                "cur_px": "front_price",
+                "next_px": "back_price",
+            }
+        ).assign(front_id=["H", None], price_field="close")
         later = bars(("2025-06-13", "M", 4), ("2025-06-13", "U", 7))
         updated = calculate_rolling_frame(
             later.rename(columns={"close": "last"}),
@@ -156,12 +162,14 @@ class RollTests(unittest.TestCase):
         self.assertEqual(tenth.roll_date.iloc[0], pd.Timestamp("2025-03-13"))
         self.assertEqual(tenth.trigger_id.iloc[:-1].tolist(), ["C1"])
         self.assertEqual(tenth.factor.iloc[0], 63 / 60)
+        self.assertEqual(tenth.cur_px.iloc[0], 60)
+        self.assertEqual(tenth.next_px.iloc[0], 63)
         with self.assertWarnsRegex(RollBreakWarning, "C10 to C11"):
             self.assertTrue(compute(march.iloc[:3], 10).empty)
         pd.testing.assert_frame_equal(compute(march.iloc[:3], 1), first)
         full = compute(data, 10, tenth)
-        self.assertEqual(full.contract_id.iloc[:-1].tolist(), ["C10", "C11"])
-        self.assertEqual(full.back_id.iloc[:-1].tolist(), ["C11", "C12"])
+        self.assertEqual(full.cur_id.iloc[:-1].tolist(), ["C10", "C11"])
+        self.assertEqual(full.next_id.iloc[:-1].tolist(), ["C11", "C12"])
         self.assertEqual(full.delta.iloc[:-1].tolist(), [3, 4])
         pd.testing.assert_frame_equal(full, compute(data, 10))
 
@@ -269,9 +277,15 @@ class RollTests(unittest.TestCase):
             output = NonDatedParquetDataset(cache_dir=tmp, name="test.rolls")
             path = Path(tmp) / "seed.parquet"
             legacy = others.rename(
-                columns={"trigger_id": "anchor_id"}
+                columns={
+                    "trigger_id": "anchor_id",
+                    "cur_id": "contract_id",
+                    "next_id": "back_id",
+                    "cur_px": "front_price",
+                    "next_px": "back_price",
+                }
             ).assign(
-                front_id=others.contract_id.where(others.back_id.notna()),
+                front_id=others.cur_id.where(others.next_id.notna()),
                 price_field="close",
             )
             legacy.to_parquet(path, index=False)
@@ -279,7 +293,14 @@ class RollTests(unittest.TestCase):
                 path, provenance={"daily_dataset": "test.daily"}
             )
             time.sleep(1.05)
-            result = update_rolling_frame(output, data, self.chain, self.rule)
+            result = update_rolling_frame(
+                output,
+                data.rename(columns={"contract_id": "ticker"}),
+                self.chain.rename(columns={"contract_id": "symbol"}),
+                self.rule,
+                contract_id_column="ticker",
+                reference_id_column="symbol",
+            )
             pd.testing.assert_frame_equal(result, first)
             expected = pd.concat([others, first], ignore_index=True)
             pd.testing.assert_frame_equal(output.read_data(), expected)
@@ -414,8 +435,14 @@ class SeriesTests(unittest.TestCase):
                 "adjustment_anchor",
             ],
         )
-        ids = ["contract_id", "trigger_id", "back_id"]
-        original = original.rename(columns={"anchor_id": "trigger_id"})
+        ids = ["cur_id", "trigger_id", "next_id"]
+        original = original.rename(
+            columns={
+                "anchor_id": "trigger_id",
+                "contract_id": "cur_id",
+                "back_id": "next_id",
+            }
+        )
         pd.testing.assert_frame_equal(
             reordered.reindex(columns=ids), original.reindex(columns=ids)
         )
@@ -423,16 +450,16 @@ class SeriesTests(unittest.TestCase):
         self.assertEqual(
             info.columns[:6].tolist(),
             [
-                "contract_id",
-                "back_id",
+                "cur_id",
+                "next_id",
                 "start",
                 "end",
                 "cum_additive_factor",
                 "cum_mult_factor",
             ],
         )
-        self.assertEqual(info.back_id.iloc[:-1].tolist(), list("MUZ"))
-        self.assertTrue(pd.isna(info.back_id.iloc[-1]))
+        self.assertEqual(info.next_id.iloc[:-1].tolist(), list("MUZ"))
+        self.assertTrue(pd.isna(info.next_id.iloc[-1]))
         self.assertEqual(info.end.iloc[0], pd.Timestamp("2025-03-14"))
         self.assertEqual(info.start.iloc[1], pd.Timestamp("2025-03-15"))
         self.assertTrue(pd.isna(info.end.iloc[-1]))
@@ -687,6 +714,20 @@ class SeriesTests(unittest.TestCase):
         )
         self.assertEqual(data.close.tolist(), [2, 1])
 
+    def test_custom_contract_id_column(self) -> None:
+        column = 'Contract "Symbol"'
+        data = self.data.rename(columns={"contract_id": column})
+        info = get_roll_info("ES.Index", rolls=self.rolls)
+        result = get_rolled_series(
+            dataset(data), info, contract_id_column=column
+        )
+        expected = get_rolled_series(dataset(self.data), self.rolls)
+        pd.testing.assert_frame_equal(
+            result, expected.rename(columns={"contract_id": column})
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown contract ID column"):
+            get_rolled_series(dataset(data), info)
+
     def test_custom_timestamp_column(self) -> None:
         root = "Bob's Index"
         column = 'Trade "Time"'
@@ -733,7 +774,7 @@ class SeriesTests(unittest.TestCase):
                 factor=[ratio, None], front_price=1, back_price=ratio
             )
             with self.assertRaisesRegex(
-                ValueError, "H to M on 2025-03-14.*front_price"
+                ValueError, "H to M on 2025-03-14.*cur_px"
             ):
                 get_rolled_series(
                     source, periods, adjustment="multiplicative"

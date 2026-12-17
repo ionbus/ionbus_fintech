@@ -116,9 +116,9 @@ _FIELDS = [
     "root",
     "series_number",
     "name",
-    "contract_id",
+    "cur_id",
     "trigger_id",
-    "back_id",
+    "next_id",
     "rule",
     "parameter",
     "lookback",
@@ -126,8 +126,8 @@ _FIELDS = [
     "date_basis",
     "target_date",
     "roll_date",
-    "front_price",
-    "back_price",
+    "cur_px",
+    "next_px",
     "delta",
     "factor",
 ]
@@ -144,15 +144,15 @@ def holding_periods_from_events(
     if events.empty:
         dates = pd.Series(index=events.index, dtype="datetime64[ns]")
         return events.assign(
-            contract_id=None, start_inclusive=dates, end_inclusive=dates
+            cur_id=None, start_inclusive=dates, end_inclusive=dates
         )
     dates = pd.to_datetime(events.roll_date).dt.normalize()
     if (
         dates.isna().any()
         or not dates.is_monotonic_increasing
         or not dates.is_unique
-        or events.contract_id.iloc[1:].tolist()
-        != events.back_id.iloc[:-1].tolist()
+        or events.cur_id.iloc[1:].tolist()
+        != events.next_id.iloc[:-1].tolist()
         or len(events[["root", "series_number", "name"]].drop_duplicates())
         != 1
     ):
@@ -178,7 +178,7 @@ def holding_periods_from_events(
         "lookback",
     ]
     current = events.iloc[[-1]][events.columns.intersection(identity)].assign(
-        contract_id=events.back_id.iloc[-1]
+        cur_id=events.next_id.iloc[-1]
     )
     periods = pd.concat([events, current], ignore_index=True)
     periods.insert(
@@ -194,10 +194,16 @@ def calculate_rolling_frame(
     rule: RollRule,
     *,
     existing: pd.DataFrame | None = None,
+    contract_id_column: str = "contract_id",
+    reference_id_column: str = "contract_id",
     price_field: str = "close",
     calendar: pd.offsets.CustomBusinessDay | None = None,
 ) -> pd.DataFrame:
-    """Build one named holding schedule, retaining the open final contract."""
+    """Build one named holding schedule, retaining the open final contract.
+
+    contract_id_column names the daily bar ID. reference_id_column names
+    its counterpart in the contracts table.
+    """
     first_start = None
     if existing is not None:
         existing = _normalize_roll_columns(existing)
@@ -215,7 +221,7 @@ def calculate_rolling_frame(
             raise ValueError("Expected an open final holding")
         if (
             len(existing) < 2
-            or existing.contract_id.iloc[-1] != existing.back_id.iloc[-2]
+            or existing.cur_id.iloc[-1] != existing.next_id.iloc[-2]
         ):
             raise ValueError("Expected a matching open holding")
         first_start = existing.start_inclusive.iloc[-1]
@@ -225,6 +231,8 @@ def calculate_rolling_frame(
         contracts,
         rule,
         existing=events,
+        contract_id_column=contract_id_column,
+        reference_id_column=reference_id_column,
         price_field=price_field,
         calendar=calendar,
     )
@@ -246,6 +254,8 @@ def _calculate_events(
     rule: RollRule,
     *,
     existing: pd.DataFrame | None = None,
+    contract_id_column: str = "contract_id",
+    reference_id_column: str = "contract_id",
     price_field: str = "close",
     calendar: pd.offsets.CustomBusinessDay | None = None,
 ) -> pd.DataFrame:
@@ -264,11 +274,17 @@ def _calculate_events(
     chain = contracts.loc[contracts.root == root].sort_values(
         "contract_month"
     )
-    for key in ("contract_month", "contract_id"):
+    if reference_id_column not in chain:
+        raise ValueError(
+            f"Unknown reference ID column {reference_id_column!r}"
+        )
+    if contract_id_column not in daily_bars:
+        raise ValueError(f"Unknown contract ID column {contract_id_column!r}")
+    for key in ("contract_month", reference_id_column):
         if chain[key].isna().any() or not chain[key].is_unique:
             raise ValueError(f"Expected unique non-null {key} for {root}")
     # Offset the priced pair only. Keep the target calendar at the front.
-    ids = chain.contract_id.iloc[series_number - 1 :].tolist()
+    ids = chain[reference_id_column].iloc[series_number - 1 :].tolist()
     method = (
         "days_before_expiry"
         if rule.days_before_expiry is not None
@@ -292,7 +308,9 @@ def _calculate_events(
                 previous.insert(2, "name", rule.name)
             if "trigger_id" not in previous:
                 previous.insert(
-                    4, "trigger_id", chain.contract_id.iloc[:n].tolist()
+                    4,
+                    "trigger_id",
+                    chain[reference_id_column].iloc[:n].tolist(),
                 )
         expected = {
             "name": rule.name,
@@ -310,9 +328,9 @@ def _calculate_events(
             )
         if (
             previous.trigger_id.tolist()
-            != chain.contract_id.iloc[:n].tolist()
-            or previous.contract_id.tolist() != ids[:n]
-            or previous.back_id.tolist() != ids[1 : n + 1]
+            != chain[reference_id_column].iloc[:n].tolist()
+            or previous.cur_id.tolist() != ids[:n]
+            or previous.next_id.tolist() != ids[1 : n + 1]
         ):
             raise ValueError(
                 "Saved rolls do not match the supplied contract chain"
@@ -324,16 +342,16 @@ def _calculate_events(
         return previous
 
     bars = daily_bars.loc[
-        daily_bars.root == root, ["date", "contract_id", price_field]
+        daily_bars.root == root, ["date", contract_id_column, price_field]
     ].copy()
     bars["date"] = pd.to_datetime(bars.date).dt.normalize()
     # Later contracts can have prices well before the front is due to roll.
     through = bars.date.max()
     if pd.isna(through):
         return previous
-    bars = bars[bars.contract_id.isin(ids[n:])]
+    bars = bars[bars[contract_id_column].isin(ids[n:])]
     prices = bars.pivot(
-        index="date", columns="contract_id", values=price_field
+        index="date", columns=contract_id_column, values=price_field
     ).sort_index()
     last = pd.Timestamp(previous.roll_date.iloc[-1]) if n else None
     rows = []
@@ -345,7 +363,7 @@ def _calculate_events(
         target = rule.target(contract.contract_month, expiry, calendar)
         if not isinstance(target, pd.Timestamp):
             warnings.warn(
-                f"{contract.contract_id}: missing expiry, deferring roll",
+                f"{contract[reference_id_column]}: missing expiry, deferring roll",
                 RollBreakWarning,
                 stacklevel=2,
             )
@@ -376,9 +394,9 @@ def _calculate_events(
                 "root": root,
                 "series_number": series_number,
                 "name": rule.name,
-                "trigger_id": contract.contract_id,
-                "contract_id": front,
-                "back_id": back,
+                "trigger_id": contract[reference_id_column],
+                "cur_id": front,
+                "next_id": back,
                 "rule": method,
                 "parameter": parameter,
                 "lookback": rule.lookback,
@@ -386,8 +404,8 @@ def _calculate_events(
                 "date_basis": contract.get("date_basis"),
                 "target_date": target,
                 "roll_date": last,
-                "front_price": f,
-                "back_price": b,
+                "cur_px": f,
+                "next_px": b,
                 "delta": b - f,
                 "factor": b / f if f else np.nan,
             }
@@ -404,6 +422,8 @@ def update_rolling_frame(
     contracts: pd.DataFrame,
     rule: RollRule,
     *,
+    contract_id_column: str = "contract_id",
+    reference_id_column: str = "contract_id",
     price_field: str = "close",
     calendar: pd.offsets.CustomBusinessDay | None = None,
 ) -> pd.DataFrame:
@@ -433,6 +453,8 @@ def update_rolling_frame(
         existing=(
             previous.reset_index(drop=True) if previous is not None else None
         ),
+        contract_id_column=contract_id_column,
+        reference_id_column=reference_id_column,
         price_field=price_field,
         calendar=calendar,
     )

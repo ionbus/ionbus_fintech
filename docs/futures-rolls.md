@@ -143,6 +143,12 @@ window for every pending roll. The latest supplied date for the root marks
 the last complete session. Pass a pandas `CustomBusinessDay` as `calendar`
 to account for holidays. The default counts Monday through Friday.
 
+For both `calculate_rolling_frame` and `update_rolling_frame`, use
+`contract_id_column="ticker"` if the daily bars identify contracts by
+`ticker`. Set `reference_id_column="symbol"` if the contracts table uses
+`symbol`. Both default to `contract_id`. The values must match across
+the two sources.
+
 Use `price_field=` to select the daily input column for each calculation.
 The schedule stores the two observed prices and their adjustments. It
 omits the source column name, which can differ across datasets. When
@@ -191,25 +197,26 @@ Each completed holding records three contract IDs.
 
 | Column | Meaning | CL 10 example |
 | --- | --- | --- |
-| `contract_id` | Contract held until the roll | CLX2022 |
-| `back_id` | Contract held after the roll | CLZ2022 |
+| `cur_id` | Contract held until the roll | CLX2022 |
+| `next_id` | Contract held after the roll | CLZ2022 |
 | `trigger_id` | Nearest eligible contract that sets the target date | CLG2022 |
 
-At rank 1, `trigger_id` matches `contract_id`. At higher ranks, the
+At rank 1, `trigger_id` matches `cur_id`. At higher ranks, the
 trigger sets the timing while the two priced contracts sit farther
 along the chain. For expiry rules, `expiry` and `date_basis` describe
 the trigger. Each completed row also records the rule, its parameter,
 the target date, the actual roll date and both prices.
 
-Older snapshots are converted in memory on read. `anchor_id` becomes
-`trigger_id`, and the reader drops the redundant `front_id` and the
-old `price_field` column. The next update that adds rolls writes the
-new layout.
+On the roll date, `cur_px` is the unadjusted price of `cur_id` and
+`next_px` is the unadjusted price of `next_id`. The generator records
+`delta = next_px - cur_px` and `factor = next_px / cur_px`. If `cur_px`
+is zero, it keeps the delta and leaves the ratio null.
 
-Compute both factors from the unadjusted
-front price F and back price B on the actual roll date. If F is exactly
-zero, keep the roll and its additive delta and store a null for the
-undefined ratio.
+Older schedules are converted in memory on read. The reader maps
+`contract_id` or `front_id` to `cur_id`, `back_id` to `next_id`,
+`front_price` and `back_price` to `cur_px` and `next_px`, and `anchor_id`
+to `trigger_id`. It drops the old `price_field` column. The next update
+that adds rolls writes the new layout.
 
 ## 3. Build a rolled series
 
@@ -217,11 +224,21 @@ undefined ratio.
 reading the cache. Output includes the active contract ID and any series
 number and name supplied by the frame.
 
-The dataset needs `root`, `contract_id`, `close` and exchange trading
-`date` as a date column. Include `timestamp` for intraday ordering. The function
-preserves the input frequency and uses the roll dates
-and factors exactly as recorded. Missing intraday bars leave gaps in the
-output without triggering a new search for a roll date.
+Bars need `root`, `close`, an exchange trading date (`date`) and a
+contract ID. The default ID column is `contract_id`. To use a different
+column, pass its name when rolling. For example, for minute bars with
+a `ticker` column and a `timestamp` column, use
+
+```python
+minutes = get_rolled_series(
+    minute_dataset, roll_info,
+    contract_id_column="ticker", timestamp_column="timestamp",
+)
+```
+
+DuckDB matches each bar’s `ticker` to the schedule’s `cur_id`. The result
+keeps the original `ticker` column and bar frequency. Missing intraday
+bars leave gaps without triggering a new search for a roll date.
 
 ### Supplying a schedule from another generator
 
@@ -233,7 +250,7 @@ contracts and dates by any method. Pass one pandas DataFrame as
 | --- | --- |
 | `root` | Product root used to filter the dataset |
 | `series_number`, `name` | Optional labels for an external schedule |
-| `contract_id` | Contract to read for this interval |
+| `cur_id` | Contract to read for this interval |
 | `start`, `end` | First and last exchange dates, both inclusive |
 | `delta`, `factor` | Additive gap and price ratio for the transition to the next row |
 
@@ -248,9 +265,9 @@ never looks up expiry dates, estimates the first start or runs a roll rule.
 With `name=None`, the first name for the matching root and rank wins in
 stored row order. An unknown schedule raises `ValueError`.
 
-The first six columns are `contract_id`, `back_id`, `start`, `end`,
+The first six columns are `cur_id`, `next_id`, `start`, `end`,
 `cum_additive_factor` and `cum_mult_factor`. All other fields follow.
-`back_id` identifies the next contract. If the input omits that column,
+`next_id` identifies the next contract. If the input omits that column,
 the reader derives it from the next holding.
 
 Both `start` and `end` include the specified trading date. A missing
@@ -295,7 +312,7 @@ before the next starts, even if that end date falls on a Sunday or holiday.
 ESH2025 includes March 14. ESM2025 starts on Saturday, March 15, even
 if its first available bar is Monday, March 17.
 
-| root | contract_id | start | end |
+| root | cur_id | start | end |
 | --- | --- | --- | --- |
 | ES.Index | ESH2025 | 2024-12-14 | 2025-03-14 |
 | ES.Index | ESM2025 | 2025-03-15 | NULL |
@@ -309,7 +326,7 @@ on the calendar day before its trading date.
 SELECT d.*
 FROM futures_daily AS d
 JOIN holding_periods AS h
-  ON d.contract_id = h.contract_id
+  ON d.contract_id = h.cur_id
  AND d.date BETWEEN h."start"
                 AND COALESCE(h."end", DATE 'infinity')
 WHERE d.root = ?
@@ -348,7 +365,7 @@ from futures_roll import Adjustment, Anchor, get_roll_info, get_rolled_series
 roll_info = get_roll_info(
     "ES.Index", 1, "Charles 1", anchor=date(2010, 1, 4)
 )
-print(roll_info[["contract_id", "cum_additive_factor", "cum_mult_factor"]])
+print(roll_info[["cur_id", "cum_additive_factor", "cum_mult_factor"]])
 es = get_rolled_series(daily, roll_info, adjustment=Adjustment.ADDITIVE)
 es.plot(x="date", y=["close", "adjusted_close"], backend="plotly")
 ```

@@ -16,7 +16,11 @@ from ionbus_parquet_cache import CacheRegistry
 def _normalize_roll_columns(frame: pd.DataFrame) -> pd.DataFrame:
     """Read legacy events and holdings without rewriting the snapshot."""
     for old, new in (
-        ("front_id", "contract_id"),
+        ("contract_id", "cur_id"),
+        ("front_id", "cur_id"),
+        ("back_id", "next_id"),
+        ("front_price", "cur_px"),
+        ("back_price", "next_px"),
         ("anchor_id", "trigger_id"),
     ):
         if old not in frame:
@@ -24,7 +28,7 @@ def _normalize_roll_columns(frame: pd.DataFrame) -> pd.DataFrame:
         if new not in frame:
             frame = frame.rename(columns={old: new})
             continue
-        # The open holding has a contract_id but no outgoing front_id.
+        # The open holding has a cur_id but no outgoing front_id.
         conflict = frame[old].notna() & ~frame[old].eq(frame[new]).fillna(
             False
         )
@@ -55,7 +59,7 @@ def get_roll_info(
 
     A missing end keeps the final contract open. Cumulative adjustments
     apply to the current holding, while delta and factor describe its roll
-    into back_id.
+    into next_id.
     """
     if type(series_number) is not int or not 1 <= series_number <= 10:
         raise ValueError("series_number must be an integer from 1 to 10")
@@ -75,12 +79,12 @@ def get_roll_info(
             f"No roll schedule for {root} {series_number}, {name=}"
         )
 
-    schedule = _validate_schedule(_normalize_roll_columns(selected))
+    schedule = _validate_schedule(selected)
     parsed = _parse_anchor(anchor)
     schedule["adjustment_anchor"] = str(parsed)
     pivot = _anchor_index(schedule, parsed)
-    if "back_id" not in schedule:
-        schedule["back_id"] = schedule.contract_id.shift(-1)
+    if "next_id" not in schedule:
+        schedule["next_id"] = schedule.cur_id.shift(-1)
     for field, output in (
         ("delta", "cum_additive_factor"),
         ("factor", "cum_mult_factor"),
@@ -100,8 +104,8 @@ def get_roll_info(
             values, pivot, multiplicative=field == "factor"
         )
     first = [
-        "contract_id",
-        "back_id",
+        "cur_id",
+        "next_id",
         "start",
         "end",
         "cum_additive_factor",
@@ -116,13 +120,14 @@ def _validate_schedule(roll_info: pd.DataFrame) -> pd.DataFrame:
     """Check a single schedule without requiring generator metadata."""
     if roll_info.empty:
         raise ValueError("roll_info must contain at least one holding")
+    roll_info = _normalize_roll_columns(roll_info)
     # Stored schedules may use the original explicit date names.
     aliases = {"start_inclusive": "start", "end_inclusive": "end"}
     for old, new in aliases.items():
         if old in roll_info and new in roll_info:
             raise ValueError(f"Supply only one of {old} and {new}")
     roll_info = roll_info.rename(columns=aliases)
-    required = {"root", "contract_id", "start", "end"}
+    required = {"root", "cur_id", "start", "end"}
     if missing := required.difference(roll_info.columns):
         raise ValueError(f"Missing holding period columns: {sorted(missing)}")
     for field in ("root", "series_number", "name"):
@@ -141,7 +146,7 @@ def _validate_schedule(roll_info: pd.DataFrame) -> pd.DataFrame:
         selected[field] = pd.to_datetime(selected[field]).dt.normalize()
     selected = selected.sort_values("start", ignore_index=True)
     starts, ends = selected.start, selected.end
-    if starts.isna().any() or selected.contract_id.isna().any():
+    if starts.isna().any() or selected.cur_id.isna().any():
         raise ValueError(
             "Holding periods require start dates and contract IDs"
         )
@@ -209,11 +214,11 @@ def _roll_factors(
     row = schedule.iloc[index]
     prices = ", ".join(
         f"{field}={row[field]}"
-        for field in ("front_price", "back_price")
+        for field in ("cur_px", "next_px")
         if field in schedule
     )
     detail = (
-        f"{row.contract_id} to {schedule.contract_id.iloc[index + 1]} "
+        f"{row.cur_id} to {schedule.cur_id.iloc[index + 1]} "
         f"on {row.end:%Y-%m-%d}, factor={values[index]}"
     )
     if prices:
@@ -272,16 +277,19 @@ def _offsets(
     return np.zeros(len(schedule))
 
 
-def _roll_query(root: str, timestamp_column: str | None) -> str:
-    """Quote the root as a literal and the sort column as an identifier."""
+def _roll_query(
+    root: str, timestamp_column: str | None, contract_id_column: str
+) -> str:
+    """Quote the root as a literal and bar column names as identifiers."""
     root_literal = root.replace("'", "''")
+    contract = contract_id_column.replace('"', '""')
     order_by = "b.date"
     if timestamp_column is not None:
         identifier = timestamp_column.replace('"', '""')
         order_by += f', b."{identifier}"'
     return f"""
         SELECT b.*, p.roll_offset
-        FROM bars_to_roll b JOIN periods p ON b.contract_id = p.contract_id
+        FROM bars_to_roll b JOIN periods p ON b."{contract}" = p.cur_id
          AND b.date BETWEEN p."start"
                         AND COALESCE(p."end", DATE 'infinity')
         WHERE b.root = '{root_literal}'
@@ -295,6 +303,7 @@ def get_rolled_series(
     *,
     adjustment: Adjustment | str = Adjustment.ADDITIVE,
     anchor: Anchor | str | date | None = None,
+    contract_id_column: str = "contract_id",
     timestamp_column: str | None = None,
     extreme_factor: float = 2.0,
     allow_extreme_factors: bool = False,
@@ -302,7 +311,8 @@ def get_rolled_series(
     """Apply one holding schedule to daily or intraday bars in trading order.
 
     Pass a frame from get_roll_info or any compatible external generator.
-    Bars need root, contract_id, close and exchange trading date (date).
+    Bars need root, close, exchange trading date (date) and a contract ID.
+    Join contract_id_column to cur_id and retain the input column name.
     Sort by date alone unless timestamp_column supplies a secondary key.
     Multiplicative factors must be positive and finite. Set
     allow_extreme_factors to bypass only the inclusive range
@@ -322,6 +332,8 @@ def get_rolled_series(
             raise ValueError("Expected one adjustment_anchor per schedule")
         anchor = schedule.adjustment_anchor.iloc[0]
     anchor = _parse_anchor(Anchor.END if anchor is None else anchor)
+    if contract_id_column not in dataset.schema.names:
+        raise ValueError(f"Unknown contract ID column {contract_id_column!r}")
     if (
         timestamp_column is not None
         and timestamp_column not in dataset.schema.names
@@ -331,9 +343,7 @@ def get_rolled_series(
     offsets = _offsets(
         schedule, adjustment, anchor, extreme_factor, allow_extreme_factors
     )
-    periods = schedule[["contract_id", "start", "end"]].assign(
-        roll_offset=offsets
-    )
+    periods = schedule[["cur_id", "start", "end"]].assign(roll_offset=offsets)
     # Filter twice deliberately. Arrow prunes files before DuckDB scans.
     # DuckDB 1.0.0 pushed down root equality but missed a two-root IN
     # filter. 1.4.3 pushed down both. The first fixed version is unknown.
@@ -345,7 +355,9 @@ def get_rolled_series(
         db.register(
             "periods", pa.Table.from_pandas(periods, preserve_index=False)
         )
-        query = db.sql(_roll_query(root, timestamp_column))
+        query = db.sql(
+            _roll_query(root, timestamp_column, contract_id_column)
+        )
         result = query.to_arrow_table().to_pandas()
     offset = result.pop("roll_offset")
     for field in ("series_number", "name"):
