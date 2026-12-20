@@ -59,7 +59,10 @@ if errorlevel 1 (
     exit /b 1
 )
 python tools\release_context.py
-if errorlevel 1 exit /b 1
+if errorlevel 1 (
+    echo ERROR: Check that python runs in your active environment and is not a Microsoft Store alias. 1>&2
+    exit /b 1
+)
 
 if not defined ANY_BRANCH call :verify_main_branch
 if errorlevel 1 exit /b 1
@@ -78,7 +81,7 @@ goto usage_error
 :usage
 echo Activate a Pixi, Conda, or virtual environment before releasing.
 echo Usage: %~nx0 [all^|build^|send^|build-pip^|send-pip^|build-conda^|send-conda] [--tag] [--any-branch] [--allow-dirty]
-echo   all: build and publish pip artifacts, then conda artifacts
+echo   all: build both distributions before uploading either
 echo   build: build pip and conda artifacts locally
 echo   send: upload pip and conda artifacts
 echo   build-pip: build pip artifacts only
@@ -118,26 +121,6 @@ if defined DIRTY_TREE (
 )
 exit /b 0
 
-:get_tag
-set "GIT_DESCRIBE_TAG="
-for /f "usebackq delims=" %%I in (`git describe --tags --exact-match 2^>nul`) do set "GIT_DESCRIBE_TAG=%%I"
-if not defined GIT_DESCRIBE_TAG (
-    echo ERROR: HEAD is not tagged. Re-run with --tag to create a release tag first.
-    exit /b 1
-)
-exit /b 0
-
-:verify_tag
-call :get_tag
-if errorlevel 1 exit /b 1
-if not "%~1"=="" (
-    if /I not "%GIT_DESCRIBE_TAG%"=="%~1" (
-        echo ERROR: expected HEAD tag "%~1" but found "%GIT_DESCRIBE_TAG%"
-        exit /b 1
-    )
-)
-exit /b 0
-
 :ensure_release_context
 if not defined ALLOW_DIRTY (
     call :verify_clean_tree
@@ -145,10 +128,14 @@ if not defined ALLOW_DIRTY (
 ) else (
     echo WARNING: building local conda test artifact from a dirty tree. 1>&2
 )
-call :verify_tag
-if errorlevel 1 exit /b 1
+set "GIT_DESCRIBE_TAG="
+for /f "usebackq delims=" %%I in (`python tools\release_context.py --current-tag`) do set "GIT_DESCRIBE_TAG=%%I"
+if not defined GIT_DESCRIBE_TAG exit /b 1
+if defined RELEASE_TAG if not "%RELEASE_TAG%"=="%GIT_DESCRIBE_TAG%" (
+    echo ERROR: HEAD tag changed during the release. 1>&2
+    exit /b 1
+)
 set "RELEASE_TAG=%GIT_DESCRIBE_TAG%"
-set "GIT_DESCRIBE_TAG=%RELEASE_TAG%"
 exit /b 0
 
 :get_conda_build_exe
@@ -190,25 +177,6 @@ if not defined CONDA_OUTPUT_PATH (
 )
 exit /b 0
 
-:verify_dist
-set "DIST_OK="
-for %%F in (dist\*.whl) do (
-    echo %%~nxF | findstr /C:"%RELEASE_TAG%" >nul && set "DIST_OK=1"
-)
-if not defined DIST_OK (
-    echo ERROR: expected wheel for tag %RELEASE_TAG% in dist\
-    exit /b 1
-)
-set "DIST_OK="
-for %%F in (dist\*.tar.gz) do (
-    echo %%~nxF | findstr /C:"%RELEASE_TAG%" >nul && set "DIST_OK=1"
-)
-if not defined DIST_OK (
-    echo ERROR: expected sdist for tag %RELEASE_TAG% in dist\
-    exit /b 1
-)
-exit /b 0
-
 :cleanup_pip
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
@@ -224,8 +192,6 @@ if /I not "%TAG_FLAG%"=="--tag" exit /b 0
 call :verify_clean_tree
 if errorlevel 1 exit /b 1
 python tools\release_context.py --tag
-if errorlevel 1 exit /b 1
-call :verify_tag
 exit /b %errorlevel%
 
 :build_pip_release
@@ -243,14 +209,7 @@ if errorlevel 1 (
         if errorlevel 1 exit /b 1
     )
 )
-python -c "import twine"
-if errorlevel 1 (
-    echo WARNING: twine is not installed in the active environment; skipping twine check
-) else (
-    python -c "import pathlib, subprocess, sys; files=sorted(str(p) for p in pathlib.Path('dist').glob('*')); sys.exit(subprocess.run([sys.executable, '-m', 'twine', 'check', *files], check=False).returncode if files else 1)"
-    if errorlevel 1 exit /b 1
-)
-call :verify_dist
+python tools\release_context.py --check-pip "%RELEASE_TAG%"
 if errorlevel 1 exit /b 1
 echo Built pip artifacts in: %CD%\dist
 exit /b 0
@@ -283,9 +242,7 @@ exit /b 0
 :send_pip_release
 call :ensure_release_context
 if errorlevel 1 exit /b 1
-call :verify_dist
-if errorlevel 1 exit /b 1
-python -c "import pathlib, subprocess, sys; files=sorted(str(p) for p in pathlib.Path('dist').glob('*')); sys.exit(subprocess.run([sys.executable, '-m', 'twine', 'upload', *files], check=False).returncode if files else 1)"
+python tools\release_context.py --upload-pip "%RELEASE_TAG%"
 exit /b %errorlevel%
 
 :send_conda_release

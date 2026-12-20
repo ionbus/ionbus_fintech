@@ -11,7 +11,7 @@ usage() {
   echo "Activate a Pixi, Conda, or virtual environment before releasing."
   echo "Usage: $0 [all|build|send|build-pip|send-pip|build-conda|send-conda]"
   echo "          [--tag] [--any-branch] [--allow-dirty]"
-  echo "  all: build and publish pip artifacts, then conda artifacts"
+  echo "  all: build both distributions before uploading either"
   echo "  build: build pip and conda artifacts locally"
   echo "  send: upload pip and conda artifacts"
   echo "  build-pip: build pip artifacts only"
@@ -48,7 +48,7 @@ if [[ -n "${ENV_NAME:-}" ]]; then
     echo "ERROR: ENV_NAME requires $runner" >&2
     exit 1
   fi
-  exec env -u ENV_NAME "$runner" "$ENV_NAME" bash "$0" "$@"
+  exec env -u ENV_NAME -u VIRTUAL_ENV "$runner" "$ENV_NAME" bash "$0" "$@"
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -78,21 +78,6 @@ verify_main_branch() {
   branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   if [[ "$branch" != "main" ]]; then
     echo "ERROR: not on main branch (currently on '$branch'). Use --any-branch to override."
-    exit 1
-  fi
-}
-
-verify_head_tag() {
-  local expected_tag="${1:-}"
-  local current_tag
-
-  current_tag="$(git describe --tags --exact-match 2>/dev/null || true)"
-  if [[ -z "$current_tag" ]]; then
-    echo "ERROR: HEAD is not tagged."
-    exit 1
-  fi
-  if [[ -n "$expected_tag" && "$current_tag" != "$expected_tag" ]]; then
-    echo "ERROR: expected HEAD tag '$expected_tag' but found '$current_tag'"
     exit 1
   fi
 }
@@ -134,100 +119,6 @@ get_conda_output_path() {
   fi
 }
 
-verify_dist_artifacts() {
-  local tag="$1"
-
-  python -c "import pathlib, sys; tag=sys.argv[1]; files=sorted(pathlib.Path('dist').iterdir()) if pathlib.Path('dist').is_dir() else []; wheel=[p for p in files if p.suffix=='.whl' and tag in p.name]; sdist=[p for p in files if p.name.endswith('.tar.gz') and tag in p.name]; sys.exit(0 if wheel and sdist else 1)" "$tag" || {
-    echo "ERROR: expected wheel and sdist for tag $tag in dist/"
-    exit 1
-  }
-}
-
-verify_built_package_versions() {
-  local tag="$1"
-
-  python -c '
-import email.parser
-import io
-import pathlib
-import re
-import sys
-import tarfile
-import zipfile
-
-tag = sys.argv[1]
-wheels = sorted(pathlib.Path("dist").glob(f"*{tag}*.whl"))
-if len(wheels) != 1:
-    raise SystemExit(f"expected exactly one wheel for {tag}, found {len(wheels)}")
-
-sdists = sorted(pathlib.Path("dist").glob(f"*{tag}*.tar.gz"))
-if len(sdists) != 1:
-    raise SystemExit(f"expected exactly one sdist for {tag}, found {len(sdists)}")
-
-version_re = re.compile("__version__\\s*=\\s*([\\\"\\x27])([^\\\"\\x27]+)\\1")
-
-
-def parse_metadata_version(text):
-    metadata = email.parser.Parser().parsestr(text)
-    return metadata["Version"]
-
-
-with zipfile.ZipFile(wheels[0]) as zf:
-    names = zf.namelist()
-    metadata_names = [n for n in names if n.endswith(".dist-info/METADATA")]
-    if len(metadata_names) != 1:
-        raise SystemExit(
-            f"expected exactly one wheel METADATA file, found {len(metadata_names)}"
-        )
-    version_names = [n for n in names if n == "ionbus_fintech/_version.py"]
-    if len(version_names) != 1:
-        raise SystemExit(
-            f"expected exactly one wheel _version.py, found {len(version_names)}"
-        )
-    metadata_version = parse_metadata_version(
-        zf.read(metadata_names[0]).decode("utf-8")
-    )
-    version_text = zf.read(version_names[0]).decode("utf-8")
-    runtime_match = version_re.search(version_text)
-    runtime_version = runtime_match.group(2) if runtime_match else None
-
-with tarfile.open(sdists[0], "r:gz") as tf:
-    names = tf.getnames()
-    pkg_info_names = [
-        n for n in names if n.count("/") == 1 and n.endswith("/PKG-INFO")
-    ]
-    if len(pkg_info_names) != 1:
-        raise SystemExit(
-            f"expected exactly one sdist PKG-INFO file, found {len(pkg_info_names)}"
-        )
-    member = tf.extractfile(pkg_info_names[0])
-    if member is None:
-        raise SystemExit(f"could not read {pkg_info_names[0]}")
-    sdist_metadata_version = parse_metadata_version(
-        io.TextIOWrapper(member, encoding="utf-8").read()
-    )
-
-if runtime_version is None:
-    raise SystemExit("could not read runtime version from wheel _version.py")
-if metadata_version != runtime_version:
-    raise SystemExit(
-        "package metadata version does not match runtime version: "
-        f"{metadata_version!r} != {runtime_version!r}"
-    )
-if metadata_version != tag:
-    raise SystemExit(
-        f"package metadata version {metadata_version!r} does not match tag {tag!r}"
-    )
-if sdist_metadata_version != tag:
-    raise SystemExit(
-        f"sdist metadata version {sdist_metadata_version!r} does not match tag {tag!r}"
-    )
-' "$tag" || {
-    echo "ERROR: built package metadata/runtime version verification failed"
-    exit 1
-  }
-}
-
 cleanup_pip_artifacts() {
   rm -rf build dist
   find . -maxdepth 1 -name "*.egg-info" -exec rm -rf {} +
@@ -243,8 +134,13 @@ ensure_release_context() {
   else
     echo "WARNING: building local conda test artifact from a dirty tree." >&2
   fi
-  verify_head_tag
-  RELEASE_TAG="$(git describe --tags --exact-match)"
+  local current
+  current="$(python tools/release_context.py --current-tag)"
+  if [[ -n "$RELEASE_TAG" && "$current" != "$RELEASE_TAG" ]]; then
+    echo "ERROR: expected HEAD tag '$RELEASE_TAG' but found '$current'" >&2
+    exit 1
+  fi
+  RELEASE_TAG="$current"
   export GIT_DESCRIBE_TAG="$RELEASE_TAG"
 }
 
@@ -263,14 +159,7 @@ build_pip_artifacts() {
     python setup.py sdist bdist_wheel
   fi
 
-  if python -c "import twine" >/dev/null 2>&1; then
-    python -c "import pathlib, subprocess, sys; files=sorted(str(p) for p in pathlib.Path('dist').glob('*')); sys.exit(subprocess.run([sys.executable, '-m', 'twine', 'check', *files], check=False).returncode if files else 1)"
-  else
-    echo "WARNING: twine is not installed in the active environment; skipping twine check"
-  fi
-
-  verify_dist_artifacts "$tag"
-  verify_built_package_versions "$tag"
+  python tools/release_context.py --check-pip "$tag"
   echo "Built pip artifacts in: $ROOT_DIR/dist"
 }
 
@@ -297,14 +186,8 @@ build_conda_artifacts() {
 }
 
 send_pip_artifacts() {
-  local tag
-
   ensure_release_context
-  tag="$RELEASE_TAG"
-  verify_dist_artifacts "$tag"
-  verify_built_package_versions "$tag"
-
-  python -c "import pathlib, subprocess, sys; files=sorted(str(p) for p in pathlib.Path('dist').glob('*')); sys.exit(subprocess.run([sys.executable, '-m', 'twine', 'upload', *files], check=False).returncode if files else 1)"
+  python tools/release_context.py --upload-pip "$RELEASE_TAG"
 }
 
 send_conda_artifacts() {
@@ -344,7 +227,6 @@ maybe_tag_release() {
   if [[ "$TAG_FLAG" == "--tag" ]]; then
     verify_clean_tree
     python tools/release_context.py --tag
-    verify_head_tag
   fi
 }
 

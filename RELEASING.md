@@ -39,7 +39,10 @@ Use [release.sh](release.sh) on macOS or Linux and
 environment with `ionbus-utils>=1.4.0.0`, `build`, `setuptools`, `wheel`,
 `twine`, `conda-build`, and `anaconda-client`. Both scripts check that
 `python` belongs to the active environment. Bash also supports an explicit
-`ENV_NAME` override through the IonBus environment runner.
+`ENV_NAME` override through the IonBus environment runner. To check the
+active environment without building or tagging, run
+`python tools/release_context.py`. Add `--current-tag` to print the
+verified version of a tagged checkout.
 
 Start on a clean `main` branch. Review the commits since the last tag.
 To create a local tag using `ionbus_utils.git_utils.auto_generate_tag` and build
@@ -50,9 +53,18 @@ both distributions without publishing, run
 ```
 
 Omit `--tag` when HEAD already has the intended numeric release tag.
-The scripts export the exact tag as `GIT_DESCRIBE_TAG`. Check that both
-packages carry that version before publishing. The scripts do not push
-commits or tags.
+Tag creation stops if HEAD already has a tag or the proposed version
+exists locally. The helper verifies that the new tag is the only tag
+on HEAD and matches the generated version. If verification fails after
+creation, the helper leaves the local tag in place and prints the command
+to delete it. Inspect the tag before deciding whether to remove it.
+
+Each build and upload checks the version again. The scripts export it
+as `GIT_DESCRIBE_TAG` and do not push commits or tags.
+
+Keep generated Graphify updates separate from source changes for easier
+review. The version calculator reads the latest commit subject, so put
+the intended version marker on the commit you plan to tag.
 
 | Mode | Action |
 | --- | --- |
@@ -69,6 +81,15 @@ for a local `build-conda` without `--tag`.
 ## Publish
 
 After reviewing the artifacts and configuring PyPI and Anaconda.org
-credentials, run `./release.sh send` or `release.bat send`. The Conda
-destination is the `ionbus` account. Push the reviewed branch and tag
-separately.
+credentials, run `./release.sh send` or `release.bat send`. The PyPI
+upload selects only the wheel and source archive for the verified tag,
+even if `dist/` contains older releases. Both scripts check the wheel's
+runtime version and both archives' metadata against the tag. To repeat
+these checks without uploading, run
+`python tools/release_context.py --check-pip VERSION` with the current tag.
+The source archive can use either `ionbus_fintech` or the older
+`ionbus-fintech` spelling. If both exist for the same version, verification
+stops so you can inspect them.
+
+The Conda destination is the `ionbus` account. Push the reviewed branch
+and tag separately.
