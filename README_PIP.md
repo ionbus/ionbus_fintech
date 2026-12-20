@@ -1,7 +1,8 @@
 # IonBus Fintech
 
-Build continuous futures series and allocate whole-share fills across
-accounts, funds, and strategies. Requires Python 3.11 or later.
+Calculate instrument values, build continuous futures series and allocate
+whole-share fills across accounts, funds, and strategies. Requires Python
+3.11 or later.
 
 ## Installation
 

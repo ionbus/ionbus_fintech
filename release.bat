@@ -1,14 +1,11 @@
 @echo off
 setlocal enabledelayedexpansion
 
-if not defined ENV_NAME set "ENV_NAME=pixi_312"
-set "RUN_ENV=%USERPROFILE%\bin\python_env_management\run-env.bat"
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=build-pip"
 set "TAG_FLAG="
 set "ANY_BRANCH="
 set "ALLOW_DIRTY="
-set "CREATED_TAG="
 set "RELEASE_TAG="
 set "CONDA_BLD_DIR=%~dp0..\ionbus_fintech_conda-bld"
 
@@ -55,12 +52,14 @@ if defined ALLOW_DIRTY if defined TAG_FLAG (
     exit /b 2
 )
 
-if not exist "%RUN_ENV%" (
-    echo ERROR: could not find run-env.bat at %RUN_ENV%
+cd /d "%~dp0"
+where python >nul 2>nul
+if errorlevel 1 (
+    echo ERROR: Activate a Python environment before releasing. 1>&2
     exit /b 1
 )
-
-cd /d "%~dp0"
+python tools\release_context.py
+if errorlevel 1 exit /b 1
 
 if not defined ANY_BRANCH call :verify_main_branch
 if errorlevel 1 exit /b 1
@@ -77,6 +76,7 @@ if /I "%MODE%"=="send-conda" goto send_conda
 goto usage_error
 
 :usage
+echo Activate a Pixi, Conda, or virtual environment before releasing.
 echo Usage: %~nx0 [all^|build^|send^|build-pip^|send-pip^|build-conda^|send-conda] [--tag] [--any-branch] [--allow-dirty]
 echo   all: build and publish pip artifacts, then conda artifacts
 echo   build: build pip and conda artifacts locally
@@ -153,11 +153,11 @@ exit /b 0
 
 :get_conda_build_exe
 set "CONDA_BUILD_EXE="
-for /f "usebackq delims=" %%I in (`call "%RUN_ENV%" "%ENV_NAME%" where conda-build 2^>nul`) do set "CONDA_BUILD_EXE=%%I"
+for /f "usebackq delims=" %%I in (`where conda-build 2^>nul`) do if not defined CONDA_BUILD_EXE set "CONDA_BUILD_EXE=%%I"
 if defined CONDA_BUILD_EXE exit /b 0
 where conda >nul 2>nul
 if errorlevel 1 (
-    echo ERROR: conda-build is not available in %ENV_NAME% and conda is not on PATH
+    echo ERROR: conda-build is not available in the active environment and conda is not on PATH
     exit /b 1
 )
 set "CONDA_BUILD_EXE=conda"
@@ -165,11 +165,11 @@ exit /b 0
 
 :get_anaconda_exe
 set "ANACONDA_EXE="
-for /f "usebackq delims=" %%I in (`call "%RUN_ENV%" "%ENV_NAME%" where anaconda 2^>nul`) do set "ANACONDA_EXE=%%I"
+for /f "usebackq delims=" %%I in (`where anaconda 2^>nul`) do if not defined ANACONDA_EXE set "ANACONDA_EXE=%%I"
 if defined ANACONDA_EXE exit /b 0
 where anaconda >nul 2>nul
 if errorlevel 1 (
-    echo ERROR: anaconda-client is not available in %ENV_NAME% and anaconda is not on PATH
+    echo ERROR: anaconda-client is not available in the active environment and anaconda is not on PATH
     exit /b 1
 )
 set "ANACONDA_EXE=anaconda"
@@ -223,48 +223,31 @@ exit /b 0
 if /I not "%TAG_FLAG%"=="--tag" exit /b 0
 call :verify_clean_tree
 if errorlevel 1 exit /b 1
-set "TAG_OUTPUT="
-for /f "usebackq delims=" %%I in (`call "%RUN_ENV%" "%ENV_NAME%" python -m ionbus_utils.git_utils.auto_tag . --name-only 2^>^&1`) do set "TAG_OUTPUT=%%I"
-set "CREATED_TAG=%TAG_OUTPUT%"
-if not "!TAG_OUTPUT:tag='=!"=="!TAG_OUTPUT!" (
-    for /f "tokens=2 delims='" %%I in ("!TAG_OUTPUT!") do set "CREATED_TAG=%%I"
-)
-if not defined CREATED_TAG (
-    echo ERROR: failed to compute new tag name
-    exit /b 1
-)
-git rev-parse -q --verify "refs/tags/%CREATED_TAG%" >nul 2>nul
-if not errorlevel 1 (
-    echo ERROR: tag "%CREATED_TAG%" already exists locally
-    exit /b 1
-)
-git tag -a "%CREATED_TAG%" -m "auto-tag %CREATED_TAG%"
+python tools\release_context.py --tag
 if errorlevel 1 exit /b 1
-call :verify_tag "%CREATED_TAG%"
-if errorlevel 1 exit /b 1
-echo Created local tag: %CREATED_TAG%
-exit /b 0
+call :verify_tag
+exit /b %errorlevel%
 
 :build_pip_release
 call :ensure_release_context
 if errorlevel 1 exit /b 1
 call :cleanup_pip
-call "%RUN_ENV%" "%ENV_NAME%" python -c "import build"
+python -c "import build"
 if errorlevel 1 (
-    call "%RUN_ENV%" "%ENV_NAME%" python setup.py sdist bdist_wheel
+    python setup.py sdist bdist_wheel
     if errorlevel 1 exit /b 1
 ) else (
-    call "%RUN_ENV%" "%ENV_NAME%" python -m build --no-isolation --skip-dependency-check
+    python -m build --no-isolation --skip-dependency-check
     if errorlevel 1 (
-        call "%RUN_ENV%" "%ENV_NAME%" python setup.py sdist bdist_wheel
+        python setup.py sdist bdist_wheel
         if errorlevel 1 exit /b 1
     )
 )
-call "%RUN_ENV%" "%ENV_NAME%" python -c "import twine"
+python -c "import twine"
 if errorlevel 1 (
-    echo WARNING: twine is not installed in %ENV_NAME%; skipping twine check
+    echo WARNING: twine is not installed in the active environment; skipping twine check
 ) else (
-    call "%RUN_ENV%" "%ENV_NAME%" python -c "import pathlib, subprocess, sys; files=sorted(str(p) for p in pathlib.Path('dist').glob('*')); sys.exit(subprocess.run([sys.executable, '-m', 'twine', 'check', *files], check=False).returncode if files else 1)"
+    python -c "import pathlib, subprocess, sys; files=sorted(str(p) for p in pathlib.Path('dist').glob('*')); sys.exit(subprocess.run([sys.executable, '-m', 'twine', 'check', *files], check=False).returncode if files else 1)"
     if errorlevel 1 exit /b 1
 )
 call :verify_dist
@@ -302,7 +285,7 @@ call :ensure_release_context
 if errorlevel 1 exit /b 1
 call :verify_dist
 if errorlevel 1 exit /b 1
-call "%RUN_ENV%" "%ENV_NAME%" python -c "import pathlib, subprocess, sys; files=sorted(str(p) for p in pathlib.Path('dist').glob('*')); sys.exit(subprocess.run([sys.executable, '-m', 'twine', 'upload', *files], check=False).returncode if files else 1)"
+python -c "import pathlib, subprocess, sys; files=sorted(str(p) for p in pathlib.Path('dist').glob('*')); sys.exit(subprocess.run([sys.executable, '-m', 'twine', 'upload', *files], check=False).returncode if files else 1)"
 exit /b %errorlevel%
 
 :send_conda_release
@@ -335,16 +318,9 @@ call :send_conda_release
 exit /b %errorlevel%
 
 :all
-call :build_pip_release
+call :build_release
 if errorlevel 1 exit /b 1
-call :send_pip_release
-if errorlevel 1 exit /b 1
-call :build_conda_release
-if errorlevel 1 exit /b 1
-call :send_conda_release
-if errorlevel 1 exit /b 1
-echo.
-echo Version/tag used: %RELEASE_TAG%
+call :send_release
 exit /b %errorlevel%
 
 :build

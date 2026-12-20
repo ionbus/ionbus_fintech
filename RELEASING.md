@@ -11,6 +11,7 @@ Install `build` and `twine` for packaging. From the repository root, run
 
 ```bash
 python -m unittest -q
+python -m unittest tools.test_release -q
 python -m build
 python -m twine check --strict dist/*
 ```
@@ -34,13 +35,14 @@ bindings is `python-duckdb`.
 ## Prepare a tagged release
 
 Use [release.sh](release.sh) on macOS or Linux and
-[release.bat](release.bat) on Windows. Both use the IonBus environment
-runner under the user's home directory. Set `ENV_NAME` to select a release
-environment with `ionbus-utils`, `build`, `setuptools`, `wheel`, `twine`,
-`conda-build`, and `anaconda-client`. See the scripts for the default.
+[release.bat](release.bat) on Windows. Activate a Pixi, Conda or virtual
+environment with `ionbus-utils>=1.4.0.0`, `build`, `setuptools`, `wheel`,
+`twine`, `conda-build`, and `anaconda-client`. Both scripts check that
+`python` belongs to the active environment. Bash also supports an explicit
+`ENV_NAME` override through the IonBus environment runner.
 
 Start on a clean `main` branch. Review the commits since the last tag.
-To create a local tag using `ionbus_utils.git_utils.auto_tag` and build
+To create a local tag using `ionbus_utils.git_utils.auto_generate_tag` and build
 both distributions without publishing, run
 
 ```bash
@@ -58,7 +60,7 @@ commits or tags.
 | `build` | Build both distributions locally |
 | `send-pip`, `send-conda` | Upload one existing build |
 | `send` | Upload both existing builds |
-| `all` | Build and upload each distribution in turn |
+| `all` | Build both distributions before uploading either |
 
 Build modes clear previous build outputs. The scripts accept
 `--any-branch` to override the branch check and `--allow-dirty` only

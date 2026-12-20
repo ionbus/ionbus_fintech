@@ -56,10 +56,12 @@ setup(
         "ionbus_fintech": [
             "py.typed",
             "README.md",
+            "README_AI.md",
             "RELEASING.md",
             "docs/allocations.md",
             "docs/futures-rolls.md",
             "docs/instruments.md",
+            "docs/proposed_next_steps.md",
             "roll_instructions.csv",
         ],
     },

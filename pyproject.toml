@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ionbus-fintech"
 authors = [{name = "Charles Lewis", email = "dev@ionbus.info"}]
-description = "Continuous futures series and whole-share fill allocations"
+description = "Instrument math, continuous futures series and whole-share fill allocations"
 readme = "README_PIP.md"
 requires-python = ">=3.11"
 classifiers = [
