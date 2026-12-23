@@ -54,3 +54,5 @@ python -m ionbus_utils.agent_skill install ionbus_fintech --platform all --proje
 The generated skill loads the guide from the active Python environment.
 See the [shared installer guide](https://github.com/ionbus/ionbus_utils/blob/main/README_AGENT_SKILLS.md)
 for user-level installation and resource lookup.
+
+Maintainers can follow the [release guide](RELEASING.md).

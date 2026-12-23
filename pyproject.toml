@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools==71.0.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["setuptools>=84", "wheel", "ionbus-build>=1.1.0.0,<2"]
+build-backend = "ionbus_build.backend"
 
 [project]
 name = "ionbus-fintech"
@@ -12,18 +12,24 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
-dynamic = ["dependencies", "version"]
+dynamic = ["version"]
+dependencies = [
+    "duckdb>=1.4.3",
+    "ionbus-parquet-cache>=1.8.0.0",
+    "ionbus-utils>=1.4.0.0",
+    "numpy>=1.24",
+    "pandas>=2.2",
+    "pyarrow>=16.0.1",
+]
 
 [project.urls]
+Documentation = "https://github.com/ionbus/ionbus_fintech/blob/main/README.md"
 Homepage = "https://github.com/ionbus/ionbus_fintech"
 Repository = "https://github.com/ionbus/ionbus_fintech"
 PyPI = "https://pypi.org/project/ionbus-fintech/"
 
 [project.optional-dependencies]
 notebook = ["marimo", "plotly"]
-
-[tool.setuptools.dynamic]
-dependencies = {file = ["requirements.txt"]}
 
 [tool.black]
 line-length = 78
@@ -33,3 +39,22 @@ extraPaths = [".."]
 
 [tool.ty.environment]
 extra-paths = [".."]
+
+[tool.ionbus-build]
+conda_channels = ["conda-forge", "ionbus"]
+anaconda_user = "ionbus"
+include_readmes = true
+exclude_directories = ["tests", "graphify-out", "feedback"]
+include_files = ["py.typed", "roll_instructions.csv", "RELEASING.md", "docs/*.md"]
+
+[tool.ionbus-build.conda]
+check_version = true
+test_imports = [
+    "ionbus_fintech",
+    "ionbus_fintech.instrument",
+    "ionbus_fintech.fill_allocator",
+    "ionbus_fintech.futures_roll",
+    "ionbus_fintech.rolled_series",
+]
+test_source_files = ["tests/*.py"]
+test_commands = ["python -m unittest discover -s tests -q"]

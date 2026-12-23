@@ -17,3 +17,10 @@ graphify-out/.graphify_*
 graphify-out/.needs_update
 graphify-out/cost.json
 graphify-out/graph_health.json
+
+# Generated build and test files
+*.conda
+*.tar.bz2
+/MANIFEST
+*.py[cod]
+.DS_Store
